@@ -187,6 +187,21 @@ pub enum Instruction {
     FenceI,
     Ecall,
     Ebreak,
+    /// MRET (0x302): return from a machine-mode trap. Requires M-mode.
+    Mret,
+    /// SRET (0x102): return from a supervisor-mode trap. Requires
+    /// S-mode or M-mode.
+    Sret,
+    /// WFI (0x105): wait for an interrupt. Legal in any mode here
+    /// (mstatus.TW is 0).
+    Wfi,
+    /// SFENCE.VMA (funct7 0x09): flush the TLB. No TLB is cached, so
+    /// this is a no-op; rs1/rs2 (the address/ASID operands) are
+    /// accepted and ignored. Requires S-mode or M-mode.
+    SfenceVma {
+        rs1: usize,
+        rs2: usize,
+    },
     Csr {
         op: CsrOp,
         csr: u16,
@@ -512,8 +527,20 @@ pub fn decode(raw: u32) -> Instruction {
             0 => match f.imm_i & 0xfff {
                 0x000 => Instruction::Ecall,
                 0x001 => Instruction::Ebreak,
-                // MRET (0x302), SRET (0x102), WFI (0x105), SFENCE.VMA,
-                // DRET: privileged system ops — Round 6.
+                0x102 => Instruction::Sret,
+                0x105 => Instruction::Wfi,
+                0x302 => Instruction::Mret,
+                // SFENCE.VMA: funct7 0x09 in bits [31:25], rs2 in
+                // [24:20], rs1 in [19:15]. Match on funct7, not the
+                // whole immediate — the low 5 bits are rs2. (The
+                // proven core's fix #11: 0x7b2 is DRET, not
+                // SFENCE.VMA, so a real sfence.vma 0x12000073 used
+                // to fault as illegal just as the kernel enables
+                // paging. DRET stays Illegal here: no debugger.)
+                _ if f.funct7 == 0x09 => Instruction::SfenceVma {
+                    rs1: f.rs1,
+                    rs2: f.rs2,
+                },
                 _ => Instruction::Illegal(raw),
             },
             1 => Instruction::Csr {
@@ -1498,5 +1525,28 @@ mod tests {
         // ecall / ebreak
         assert_eq!(decode(0x0000_0073), Instruction::Ecall);
         assert_eq!(decode(0x0010_0073), Instruction::Ebreak);
+    }
+
+    #[test]
+    fn decode_privileged_system_ops() {
+        // MRET (0x302), SRET (0x102), WFI (0x105).
+        assert_eq!(decode(0x3020_0073), Instruction::Mret);
+        assert_eq!(decode(0x1020_0073), Instruction::Sret);
+        assert_eq!(decode(0x1050_0073), Instruction::Wfi);
+        // SFENCE.VMA (funct7 0x09): 0x12000073, and with rs1/rs2 set
+        // (sfence.vma x1, x2 = 0x12208073: funct7 0x09, rs2=2, rs1=1).
+        assert_eq!(
+            decode(0x1200_0073),
+            Instruction::SfenceVma { rs1: 0, rs2: 0 }
+        );
+        assert_eq!(
+            decode(0x1220_8073),
+            Instruction::SfenceVma { rs1: 1, rs2: 2 }
+        );
+        // DRET (0x7b2) is not SFENCE.VMA and not implemented here:
+        // it stays Illegal (proven-core fix #11).
+        assert!(matches!(decode(0x7b20_0073), Instruction::Illegal(_)));
+        // Other funct7 values in the SYSTEM funct3-0 slot are illegal.
+        assert!(matches!(decode(0x1000_0073), Instruction::Illegal(_)));
     }
 }

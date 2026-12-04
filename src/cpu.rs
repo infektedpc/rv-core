@@ -11,10 +11,15 @@
 //! 0x79 arm is deliberately NOT ported.
 //!
 //! Pure semantics: [`Cpu::step`] returns a [`StepOutcome`]; no I/O
-//! happens inside instruction handlers. Traps are *reported* to the
-//! caller, not taken — trap redirection to `mtvec` / `stvec` (and Sv39
-//! translation) lands in Round 6, so on a trap `pc` still points at
-//! the faulting instruction.
+//! happens inside instruction handlers. Traps are *taken* (Round 6a):
+//! a synchronous exception writes `*epc` / `*cause` / `*tval`, saves
+//! the interrupted privilege in MPP/SPP, and jumps to `*tvec` (direct
+//! for exceptions, vectored for interrupts); `medeleg` / `mideleg`
+//! delegate to S-mode when the current privilege is below the target.
+//! Interrupts are checked at instruction boundaries, in the spec
+//! priority order. Sv39 translation lives in the bus
+//! ([`Sv39Memory`](crate::mmu::Sv39Memory)); the CPU pushes
+//! satp/privilege/SUM/MXR into it at the top of every step.
 //
 //! Compressed instructions (RVC) fetch in 16-bit halves: IALIGN=16,
 //! so any 2-byte-aligned pc is a valid fetch address and a 32-bit
@@ -22,7 +27,13 @@
 //! instruction expands to its 32-bit equivalent (`decode::
 //! expand_compressed`) and executes with a 2-byte fall-through.
 
-use crate::csr::{CsrFile, CSR_FCSR, CSR_FFLAGS, CSR_FRM, CSR_MISA};
+use crate::csr::{
+    CsrFile, CSR_FCSR, CSR_FFLAGS, CSR_FRM, CSR_MCAUSE, CSR_MEDELEG, CSR_MEPC, CSR_MIDELEG,
+    CSR_MIE, CSR_MIP, CSR_MISA, CSR_MSTATUS, CSR_MTVAL, CSR_MTVEC, CSR_SATP, CSR_SCAUSE, CSR_SEPC,
+    CSR_SIP, CSR_STVAL, CSR_STVEC, MIP_MEIP, MIP_MSIP, MIP_MTIP, MIP_SEIP, MIP_SSIP, MIP_STIP,
+    MSTATUS_MIE, MSTATUS_MPIE, MSTATUS_MPP_MASK, MSTATUS_MPP_SHIFT, MSTATUS_MXR, MSTATUS_SIE,
+    MSTATUS_SPIE, MSTATUS_SPP_SHIFT, MSTATUS_SUM,
+};
 use crate::decode::{decode, expand_compressed, CsrOp, CsrSrc, Instruction};
 use crate::mmu::{MemoryBus, Trap, TrapKind};
 
@@ -39,12 +50,25 @@ pub enum PrivilegeMode {
 pub enum StepOutcome {
     /// One instruction executed.
     Ran,
-    /// A trap was raised; `pc` still points at the faulting instruction.
+    /// A synchronous exception was raised and taken: `*epc` /
+    /// `*cause` / `*tval` are written and `pc` is now the handler
+    /// (`*tvec`). The faulting instruction did not retire.
     Trapped(Trap),
-    /// ECALL executed; `pc` already advanced past it.
+    /// ECALL executed and taken as a trap (like any other exception:
+    /// `*epc` is the ECALL's own address, `*cause` is 8/9/11 by mode,
+    /// `*tval` is 0, `pc` is now the handler). The ECALL retired.
     Ecall(TrapKind),
-    /// EBREAK executed; `pc` already advanced past it.
+    /// EBREAK executed and taken as a trap (`*cause` 3, `*tval` the
+    /// EBREAK's address, `pc` now the handler). The EBREAK retired.
     Ebreak,
+    /// An interrupt was taken at this instruction boundary: `*epc` is
+    /// the next instruction to execute, `*cause` is the interrupt
+    /// code (interrupt bit clear here; bit 63 set in the CSR), `pc`
+    /// is now the handler. No instruction retired.
+    Interrupt(u64),
+    /// The CPU is asleep in WFI: no enabled pending interrupt has
+    /// arrived, so no instruction executed or retired.
+    Waiting,
     /// The CPU is halted; `step()` is a no-op.
     Halted,
 }
@@ -54,12 +78,16 @@ pub enum StepOutcome {
 pub enum RunOutcome {
     /// Ran the requested number of steps.
     Completed,
-    /// Stopped on a trap.
+    /// Stopped on a trap (already taken: `pc` is the handler).
     Trapped(Trap),
-    /// Stopped on an ECALL.
+    /// Stopped on an ECALL (already taken as a trap).
     Ecall(TrapKind),
-    /// Stopped on an EBREAK.
+    /// Stopped on an EBREAK (already taken as a trap).
     Ebreak,
+    /// Stopped on a taken interrupt.
+    Interrupted(u64),
+    /// Stopped because the CPU fell asleep in WFI.
+    Waiting,
     /// The CPU halted.
     Halted,
 }
@@ -90,6 +118,9 @@ pub struct Cpu<B: MemoryBus> {
     pub cycles: u64,
     pub instret: u64,
     pub halted: bool,
+    /// Set by WFI: the CPU is asleep until an enabled pending
+    /// interrupt arrives (see [`Cpu::step`]).
+    pub wfi: bool,
 }
 
 impl<B: MemoryBus> Cpu<B> {
@@ -117,6 +148,7 @@ impl<B: MemoryBus> Cpu<B> {
             cycles: 0,
             instret: 0,
             halted: false,
+            wfi: false,
         }
     }
 
@@ -166,26 +198,52 @@ impl<B: MemoryBus> Cpu<B> {
         self.csrs.set_fs_dirty();
     }
 
-    /// Execute one instruction (fetch, decode, execute). Returns
-    /// [`StepOutcome::Halted`] if the CPU is already halted.
+    /// Execute one instruction (fetch, decode, execute), taking any
+    /// trap or interrupt. Returns [`StepOutcome::Halted`] if the CPU
+    /// is already halted.
     ///
     /// Fetch is in 16-bit halves: a halfword with low bits `!= 0b11`
     /// is a compressed instruction (expanded, executed with a 2-byte
     /// fall-through); otherwise the second half is fetched and the
-    /// two halves form a 32-bit instruction. Any exception — fetch
-    /// fault, illegal instruction, ECALL/EBREAK, or an execution
-    /// trap — clears the LR/SC reservation.
+    /// two halves form a 32-bit instruction. Any synchronous
+    /// exception — fetch fault, illegal instruction, ECALL/EBREAK, or
+    /// an execution trap — is *taken* (see [`Cpu::take_trap`):
+    /// `*epc` / `*cause` / `*tval` written, `pc` redirected to
+    /// `*tvec`) and clears the LR/SC reservation. A pending enabled
+    /// interrupt is taken at the instruction boundary instead of
+    /// executing (see [`Cpu::check_interrupts`]). While `wfi` is set
+    /// the CPU sleeps: it returns [`StepOutcome::Waiting`] until an
+    /// enabled pending interrupt arrives.
     pub fn step(&mut self) -> StepOutcome {
         if self.halted {
             return StepOutcome::Halted;
         }
         self.cycles = self.cycles.wrapping_add(1);
+        // A translating bus (Sv39) needs this step's satp / privilege
+        // / SUM / MXR before the first fetch.
+        self.sync_vm_state();
+        if self.wfi {
+            // Wake on an enabled pending interrupt (mip & mie); if
+            // none, stay asleep without executing (or retiring) an
+            // instruction.
+            if self.pending_enabled_interrupt() {
+                self.wfi = false;
+            } else {
+                return StepOutcome::Waiting;
+            }
+        }
+        if let Some(cause) = self.check_interrupts() {
+            self.reservation = None;
+            return StepOutcome::Interrupt(cause);
+        }
         let pc = self.pc;
         // IALIGN=16 with RVC: any 2-byte-aligned pc is a valid fetch
         // address; odd pcs still fault.
         if !pc.is_multiple_of(2) {
             self.reservation = None;
-            return StepOutcome::Trapped(Trap::new(TrapKind::InstructionAddressMisaligned, pc));
+            let trap = Trap::new(TrapKind::InstructionAddressMisaligned, pc);
+            self.take_trap(trap, pc);
+            return StepOutcome::Trapped(trap);
         }
         let outcome = self.step_inner(pc);
         if !matches!(outcome, StepOutcome::Ran) {
@@ -197,26 +255,34 @@ impl<B: MemoryBus> Cpu<B> {
     fn step_inner(&mut self, pc: u64) -> StepOutcome {
         let lo = match self.bus.fetch_u16(pc) {
             Ok(half) => half,
-            Err(_) => {
-                return StepOutcome::Trapped(Trap::new(TrapKind::InstructionAccessFault, pc));
+            Err(trap) => {
+                // The bus reports the right kind (an Sv39 fetch page
+                // fault survives; see FlatMemory::fetch_u16).
+                self.take_trap(trap, pc);
+                return StepOutcome::Trapped(trap);
             }
         };
         let (instr, raw, len) = if lo & 0x3 != 0x3 {
             // Compressed instruction: expand to its 32-bit equivalent.
             // A reserved expansion traps with the halfword as tval.
             let Some(expanded) = expand_compressed(lo) else {
-                return StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, lo as u64));
+                let trap = Trap::new(TrapKind::IllegalInstruction, lo as u64);
+                self.take_trap(trap, pc);
+                return StepOutcome::Trapped(trap);
             };
             let instr = decode(expanded);
             if let Instruction::Illegal(_) = instr {
-                return StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, lo as u64));
+                let trap = Trap::new(TrapKind::IllegalInstruction, lo as u64);
+                self.take_trap(trap, pc);
+                return StepOutcome::Trapped(trap);
             }
             (instr, expanded, 2)
         } else {
             let hi = match self.bus.fetch_u16(pc.wrapping_add(2)) {
                 Ok(half) => half,
-                Err(_) => {
-                    return StepOutcome::Trapped(Trap::new(TrapKind::InstructionAccessFault, pc));
+                Err(trap) => {
+                    self.take_trap(trap, pc);
+                    return StepOutcome::Trapped(trap);
                 }
             };
             let raw = (lo as u32) | ((hi as u32) << 16);
@@ -229,21 +295,33 @@ impl<B: MemoryBus> Cpu<B> {
                 StepOutcome::Ran
             }
             Ok(ExecResult::Ecall(kind)) => {
-                self.pc = pc.wrapping_add(len);
+                // ECALL is a taken trap like any other: *epc is the
+                // ECALL's own address (the handler advances it past
+                // the instruction before returning), *tval is 0.
                 self.instret = self.instret.wrapping_add(1);
+                let trap = Trap::new(kind, 0);
+                self.take_trap(trap, pc);
                 StepOutcome::Ecall(kind)
             }
             Ok(ExecResult::Ebreak) => {
-                self.pc = pc.wrapping_add(len);
                 self.instret = self.instret.wrapping_add(1);
+                let trap = Trap::new(TrapKind::Breakpoint, pc);
+                self.take_trap(trap, pc);
                 StepOutcome::Ebreak
             }
-            Err(trap) => StepOutcome::Trapped(trap),
+            Err(trap) => {
+                self.take_trap(trap, pc);
+                StepOutcome::Trapped(trap)
+            }
         }
     }
 
     /// Run up to `max_steps` instructions, stopping early on any
-    /// trap, ECALL, EBREAK, or halt. Returns how the run ended.
+    /// trap, ECALL, EBREAK, interrupt, WFI sleep, or halt. Traps are
+    /// already taken when the run stops, so the caller can inspect
+    /// `*epc` / `*cause` / `*tval` and `pc` (the handler). A
+    /// full-system loop that keeps executing through traps should
+    /// call [`Cpu::step`] directly instead.
     pub fn run(&mut self, max_steps: u64) -> RunOutcome {
         for _ in 0..max_steps {
             match self.step() {
@@ -251,10 +329,287 @@ impl<B: MemoryBus> Cpu<B> {
                 StepOutcome::Trapped(trap) => return RunOutcome::Trapped(trap),
                 StepOutcome::Ecall(kind) => return RunOutcome::Ecall(kind),
                 StepOutcome::Ebreak => return RunOutcome::Ebreak,
+                StepOutcome::Interrupt(cause) => return RunOutcome::Interrupted(cause),
+                StepOutcome::Waiting => return RunOutcome::Waiting,
                 StepOutcome::Halted => return RunOutcome::Halted,
             }
         }
         RunOutcome::Completed
+    }
+
+    // ------------------------------------------------------------------
+    // Traps and interrupts (Round 6a). Ported from the proven core's
+    // `take_trap` / `take_interrupt` / `check_interrupts`, with two
+    // deliberate fixes:
+    // * Interrupts are taken when the current privilege is *below*
+    //   the target's, regardless of the target's global enable bit
+    //   (the proven core required MIE/SIE in S/U mode too). The
+    //   spec rule: an interrupt is taken when its target privilege
+    //   is above the current one, or equal to it with xIE set.
+    // * SSIP written through `sip` feeds the pending set (see
+    //   `effective_mip`); the proven core's check read raw MIP only,
+    //   so an SSIP set via sip never fired.
+    // ------------------------------------------------------------------
+
+    /// Push the current satp / privilege / SUM / MXR into the bus so
+    /// a translating bus (Sv39) sees this step's state.
+    fn sync_vm_state(&mut self) {
+        let mstatus = self.csrs.raw(CSR_MSTATUS);
+        self.bus.set_vm_state(
+            self.csrs.raw(CSR_SATP),
+            self.privilege as u64,
+            mstatus & MSTATUS_SUM != 0,
+            mstatus & MSTATUS_MXR != 0,
+        );
+    }
+
+    /// Pending interrupts: raw MIP, plus SSIP from the SIP register
+    /// (sip.SSIP is the writable supervisor software-interrupt
+    /// pending bit; mip.SSIP mirrors it).
+    fn effective_mip(&self) -> u64 {
+        self.csrs.raw(CSR_MIP) | (self.csrs.raw(CSR_SIP) & MIP_SSIP)
+    }
+
+    /// True when any interrupt is both pending and enabled
+    /// (mip & mie). This is the WFI wake condition: it does not
+    /// require the interrupt to be takeable right now (e.g. in
+    /// M-mode with MIE=0, WFI still wakes — it just resumes without
+    /// taking the interrupt).
+    fn pending_enabled_interrupt(&self) -> bool {
+        self.effective_mip() & self.csrs.raw(CSR_MIE) != 0
+    }
+
+    /// Set or clear pending-interrupt bits in MIP (the hook the CLINT
+    /// drives in Round 6b: MTIP when mtime reaches mtimecmp, MSIP
+    /// for IPIs; the PLIC drives MEIP/SEIP). `mask` is one or more
+    /// `MIP_*` bits.
+    pub fn set_interrupt_pending(&mut self, mask: u64, pending: bool) {
+        let mip = self.csrs.raw(CSR_MIP);
+        self.csrs
+            .raw_write(CSR_MIP, if pending { mip | mask } else { mip & !mask });
+    }
+
+    /// Take a synchronous exception: write `*epc` / `*cause` /
+    /// `*tval`, save the interrupted privilege in MPP/SPP, save the
+    /// interrupt-enable bit in MPIE/SPIE and clear it, switch to M
+    /// (or S if delegated), and jump to `*tvec` (direct — exceptions
+    /// never use the vectored offset). `instr_pc` is the faulting
+    /// instruction's address — for ECALL/EBREAK too: the handler
+    /// advances `*epc` past the instruction before returning.
+    fn take_trap(&mut self, trap: Trap, instr_pc: u64) {
+        let cause = trap.kind.cause();
+        let delegated = self.privilege != PrivilegeMode::Machine
+            && (self.csrs.raw(CSR_MEDELEG) >> cause) & 1 == 1;
+        if delegated {
+            self.csrs.raw_write(CSR_SEPC, instr_pc);
+            self.csrs.raw_write(CSR_SCAUSE, cause);
+            self.csrs.raw_write(CSR_STVAL, trap.tval);
+            let mstatus = self.csrs.raw(CSR_MSTATUS);
+            let sie = mstatus & MSTATUS_SIE != 0;
+            let mut ns = mstatus & !MSTATUS_SIE;
+            if sie {
+                ns |= MSTATUS_SPIE;
+            } else {
+                ns &= !MSTATUS_SPIE;
+            }
+            let spp = if self.privilege == PrivilegeMode::Supervisor {
+                1
+            } else {
+                0
+            };
+            ns = (ns & !(1 << MSTATUS_SPP_SHIFT)) | (spp << MSTATUS_SPP_SHIFT);
+            self.csrs.raw_write(CSR_MSTATUS, ns);
+            self.privilege = PrivilegeMode::Supervisor;
+            self.pc = self.csrs.raw(CSR_STVEC) & !0x3;
+        } else {
+            self.csrs.raw_write(CSR_MEPC, instr_pc);
+            self.csrs.raw_write(CSR_MCAUSE, cause);
+            self.csrs.raw_write(CSR_MTVAL, trap.tval);
+            let mstatus = self.csrs.raw(CSR_MSTATUS);
+            let mie = mstatus & MSTATUS_MIE != 0;
+            let mut nm = mstatus & !MSTATUS_MIE;
+            if mie {
+                nm |= MSTATUS_MPIE;
+            } else {
+                nm &= !MSTATUS_MPIE;
+            }
+            nm = (nm & !MSTATUS_MPP_MASK) | ((self.privilege as u64) << MSTATUS_MPP_SHIFT);
+            self.csrs.raw_write(CSR_MSTATUS, nm);
+            self.privilege = PrivilegeMode::Machine;
+            self.pc = self.csrs.raw(CSR_MTVEC) & !0x3;
+        }
+        self.reservation = None;
+    }
+
+    /// Take an interrupt of `cause` (without the interrupt bit):
+    /// `*epc` is the next instruction to execute, `*cause` has bit 63
+    /// set, `*tval` is 0, and `*tvec` uses the vectored offset
+    /// (base + 4*cause) when the mode bits are 1. Delegation via
+    /// mideleg, as in [`Cpu::take_trap`].
+    fn take_interrupt(&mut self, cause: u64) {
+        let stored = cause | (1u64 << 63);
+        let delegated = self.privilege != PrivilegeMode::Machine
+            && (self.csrs.raw(CSR_MIDELEG) >> cause) & 1 == 1;
+        if delegated {
+            self.csrs.raw_write(CSR_SEPC, self.pc);
+            self.csrs.raw_write(CSR_SCAUSE, stored);
+            self.csrs.raw_write(CSR_STVAL, 0);
+            let mstatus = self.csrs.raw(CSR_MSTATUS);
+            let sie = mstatus & MSTATUS_SIE != 0;
+            let mut ns = mstatus & !MSTATUS_SIE;
+            if sie {
+                ns |= MSTATUS_SPIE;
+            } else {
+                ns &= !MSTATUS_SPIE;
+            }
+            let spp = if self.privilege == PrivilegeMode::Supervisor {
+                1
+            } else {
+                0
+            };
+            ns = (ns & !(1 << MSTATUS_SPP_SHIFT)) | (spp << MSTATUS_SPP_SHIFT);
+            self.csrs.raw_write(CSR_MSTATUS, ns);
+            self.privilege = PrivilegeMode::Supervisor;
+            let tvec = self.csrs.raw(CSR_STVEC);
+            self.pc = if tvec & 0x3 == 1 {
+                (tvec & !0x3).wrapping_add(4 * cause)
+            } else {
+                tvec & !0x3
+            };
+        } else {
+            self.csrs.raw_write(CSR_MEPC, self.pc);
+            self.csrs.raw_write(CSR_MCAUSE, stored);
+            self.csrs.raw_write(CSR_MTVAL, 0);
+            let mstatus = self.csrs.raw(CSR_MSTATUS);
+            let mie = mstatus & MSTATUS_MIE != 0;
+            let mut nm = mstatus & !MSTATUS_MIE;
+            if mie {
+                nm |= MSTATUS_MPIE;
+            } else {
+                nm &= !MSTATUS_MPIE;
+            }
+            nm = (nm & !MSTATUS_MPP_MASK) | ((self.privilege as u64) << MSTATUS_MPP_SHIFT);
+            self.csrs.raw_write(CSR_MSTATUS, nm);
+            self.privilege = PrivilegeMode::Machine;
+            let tvec = self.csrs.raw(CSR_MTVEC);
+            self.pc = if tvec & 0x3 == 1 {
+                (tvec & !0x3).wrapping_add(4 * cause)
+            } else {
+                tvec & !0x3
+            };
+        }
+        self.reservation = None;
+    }
+
+    /// Take the highest-priority pending enabled interrupt, if one
+    /// can be taken now. Priority (spec): MEI > MSI > MTI > SEI >
+    /// SSI > STI. An interrupt is enabled when its bit is set in
+    /// both mip and mie. It is taken when its target privilege (S if
+    /// delegated and the hart is not in M-mode, else M) is above the
+    /// current privilege, or equal to it with the target's global
+    /// enable bit (SIE/MIE) set. Returns the taken cause, or None.
+    fn check_interrupts(&mut self) -> Option<u64> {
+        let pending = self.effective_mip() & self.csrs.raw(CSR_MIE);
+        if pending == 0 {
+            return None;
+        }
+        let mstatus = self.csrs.raw(CSR_MSTATUS);
+        let mideleg = self.csrs.raw(CSR_MIDELEG);
+        const ORDER: [(u64, u64); 6] = [
+            (MIP_MEIP, 11),
+            (MIP_MSIP, 3),
+            (MIP_MTIP, 7),
+            (MIP_SEIP, 9),
+            (MIP_SSIP, 1),
+            (MIP_STIP, 5),
+        ];
+        for (bit, cause) in ORDER {
+            if pending & bit == 0 {
+                continue;
+            }
+            let to_s = self.privilege != PrivilegeMode::Machine && (mideleg >> cause) & 1 == 1;
+            let takeable = match self.privilege {
+                // Delegation never applies in M-mode; only MIE gates.
+                PrivilegeMode::Machine => mstatus & MSTATUS_MIE != 0,
+                // An M-target interrupt is taken from S regardless of
+                // MIE; an S-target one needs SIE.
+                PrivilegeMode::Supervisor => {
+                    if to_s {
+                        mstatus & MSTATUS_SIE != 0
+                    } else {
+                        true
+                    }
+                }
+                // U-mode is below both targets: any enabled pending
+                // interrupt is taken, regardless of SIE/MIE.
+                PrivilegeMode::User => true,
+            };
+            if takeable {
+                self.wfi = false;
+                self.take_interrupt(cause);
+                return Some(cause);
+            }
+        }
+        None
+    }
+
+    /// Perform an MRET: restore the privilege from MPP (and MIE from
+    /// MPIE), set MPIE=1 and MPP=U, and jump to MEPC. This is the
+    /// MRET instruction's body (which additionally requires M-mode)
+    /// and the user-mode syscall bridge's return path after a taken
+    /// ECALL (see [`Cpu::return_from_ecall`]).
+    pub fn mret(&mut self) {
+        let mstatus = self.csrs.raw(CSR_MSTATUS);
+        let mpp = (mstatus & MSTATUS_MPP_MASK) >> MSTATUS_MPP_SHIFT;
+        let mpie = mstatus & MSTATUS_MPIE != 0;
+        let mut nm = mstatus & !(MSTATUS_MPIE | MSTATUS_MPP_MASK);
+        nm |= MSTATUS_MPIE;
+        if mpie {
+            nm |= MSTATUS_MIE;
+        } else {
+            nm &= !MSTATUS_MIE;
+        }
+        self.csrs.raw_write(CSR_MSTATUS, nm);
+        self.privilege = match mpp {
+            0 => PrivilegeMode::User,
+            1 => PrivilegeMode::Supervisor,
+            3 => PrivilegeMode::Machine,
+            _ => PrivilegeMode::User, // MPP=2 is reserved; treat as U (proven core)
+        };
+        self.pc = self.csrs.raw(CSR_MEPC);
+    }
+
+    /// Perform an SRET: restore the privilege from SPP (and SIE from
+    /// SPIE), set SPIE=1 and SPP=U, and jump to SEPC. The SRET
+    /// instruction additionally requires S-mode or M-mode.
+    pub fn sret(&mut self) {
+        let mstatus = self.csrs.raw(CSR_MSTATUS);
+        let spie = mstatus & MSTATUS_SPIE != 0;
+        let spp = (mstatus >> MSTATUS_SPP_SHIFT) & 1;
+        let mut ns = mstatus & !MSTATUS_SPIE;
+        ns |= MSTATUS_SPIE;
+        if spie {
+            ns |= MSTATUS_SIE;
+        } else {
+            ns &= !MSTATUS_SIE;
+        }
+        ns &= !(1 << MSTATUS_SPP_SHIFT);
+        self.csrs.raw_write(CSR_MSTATUS, ns);
+        self.privilege = if spp == 1 {
+            PrivilegeMode::Supervisor
+        } else {
+            PrivilegeMode::User
+        };
+        self.pc = self.csrs.raw(CSR_SEPC);
+    }
+
+    /// Return from a taken ECALL the way the user-mode syscall bridge
+    /// needs: advance MEPC past the 4-byte ECALL, then MRET (which
+    /// restores the pre-trap privilege from MPP and jumps to MEPC).
+    pub fn return_from_ecall(&mut self) {
+        let mepc = self.csrs.raw(CSR_MEPC);
+        self.csrs.raw_write(CSR_MEPC, mepc.wrapping_add(4));
+        self.mret();
     }
 
     fn illegal(&self, raw: u32) -> Trap {
@@ -578,6 +933,37 @@ impl<B: MemoryBus> Cpu<B> {
                 Ok(ExecResult::Ecall(kind))
             }
             Instruction::Ebreak => Ok(ExecResult::Ebreak),
+            Instruction::Mret => {
+                if self.privilege != PrivilegeMode::Machine {
+                    return Err(self.illegal(raw));
+                }
+                self.mret();
+                Ok(ExecResult::Next(self.pc))
+            }
+            Instruction::Sret => {
+                // SRET needs S-mode or M-mode (mstatus.TSR is 0 here,
+                // so no extra restriction in S-mode).
+                if self.privilege == PrivilegeMode::User {
+                    return Err(self.illegal(raw));
+                }
+                self.sret();
+                Ok(ExecResult::Next(self.pc))
+            }
+            Instruction::Wfi => {
+                // Legal in any mode here (mstatus.TW is 0). Sleep
+                // until an enabled pending interrupt arrives; step()
+                // handles the wake.
+                self.wfi = true;
+                Ok(ExecResult::Next(next))
+            }
+            Instruction::SfenceVma { .. } => {
+                // SFENCE.VMA needs S-mode or M-mode. No TLB is
+                // cached, so it is a no-op; rs1/rs2 are ignored.
+                if self.privilege == PrivilegeMode::User {
+                    return Err(self.illegal(raw));
+                }
+                Ok(ExecResult::Next(next))
+            }
             Instruction::Csr { op, csr, rd, src } => {
                 self.execute_csr(op, csr, rd, src)?;
                 Ok(ExecResult::Next(next))
@@ -1856,9 +2242,12 @@ fn fclass_f64(a: f64) -> u64 {
 mod tests {
     use super::*;
     use crate::csr::{
-        CSR_FCSR, CSR_FRM, CSR_MISA, CSR_MSTATUS, CSR_MTVEC, CSR_SATP, CSR_SSTATUS, MSTATUS_FS_MASK,
+        CSR_FCSR, CSR_FRM, CSR_MCAUSE, CSR_MEDELEG, CSR_MEPC, CSR_MIDELEG, CSR_MIE, CSR_MISA,
+        CSR_MSTATUS, CSR_MTVAL, CSR_MTVEC, CSR_SATP, CSR_SCAUSE, CSR_SEPC, CSR_SSTATUS, CSR_STVAL,
+        CSR_STVEC, MSTATUS_FS_MASK, MSTATUS_MIE, MSTATUS_MPIE, MSTATUS_MPP_MASK, MSTATUS_MPP_SHIFT,
+        MSTATUS_SIE, MSTATUS_SPIE, MSTATUS_SPP_SHIFT,
     };
-    use crate::mmu::{FlatMemory, Perms};
+    use crate::mmu::{FlatMemory, Perms, Sv39Memory};
 
     fn enc_i(imm: i32, rs1: u32, funct3: u32, rd: u32, opcode: u32) -> u32 {
         (((imm as u32) & 0xfff) << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode
@@ -2340,22 +2729,43 @@ mod tests {
 
     #[test]
     fn ecall_reports_privilege() {
+        // Round 6a: an ECALL is a taken trap now — mepc is the ECALL's
+        // own address, mcause is 8/9/11 by mode, pc is the handler
+        // (mtvec, 0 by default), and the privilege is M with MPP
+        // saving the mode the ECALL came from.
         let mut cpu = cpu_with(&[0x0000_0073]);
         cpu.privilege = PrivilegeMode::User;
         assert_eq!(cpu.step(), StepOutcome::Ecall(TrapKind::EcallU));
-        assert_eq!(cpu.pc, 0x1004);
+        assert_eq!(cpu.csrs.raw(CSR_MEPC), 0x1000);
+        assert_eq!(cpu.csrs.raw(CSR_MCAUSE), 8);
+        assert_eq!(cpu.csrs.raw(CSR_MTVAL), 0);
+        assert_eq!(cpu.pc, 0);
+        assert_eq!(cpu.privilege, PrivilegeMode::Machine);
+        assert_eq!(
+            cpu.csrs.raw(CSR_MSTATUS) & MSTATUS_MPP_MASK,
+            (PrivilegeMode::User as u64) << MSTATUS_MPP_SHIFT
+        );
         let mut cpu = cpu_with(&[0x0000_0073]);
         cpu.privilege = PrivilegeMode::Supervisor;
         assert_eq!(cpu.step(), StepOutcome::Ecall(TrapKind::EcallS));
+        assert_eq!(cpu.csrs.raw(CSR_MCAUSE), 9);
+        assert_eq!(cpu.csrs.raw(CSR_MEPC), 0x1000);
         let mut cpu = cpu_with(&[0x0000_0073]);
         assert_eq!(cpu.step(), StepOutcome::Ecall(TrapKind::EcallM));
+        assert_eq!(cpu.csrs.raw(CSR_MCAUSE), 11);
+        assert_eq!(cpu.csrs.raw(CSR_MEPC), 0x1000);
     }
 
     #[test]
     fn ebreak_reports_event() {
+        // Round 6a: an EBREAK is a taken trap — mepc/mtval are the
+        // EBREAK's address, mcause is 3, pc is the handler.
         let mut cpu = cpu_with(&[0x0010_0073]);
         assert_eq!(cpu.step(), StepOutcome::Ebreak);
-        assert_eq!(cpu.pc, 0x1004);
+        assert_eq!(cpu.csrs.raw(CSR_MEPC), 0x1000);
+        assert_eq!(cpu.csrs.raw(CSR_MCAUSE), 3);
+        assert_eq!(cpu.csrs.raw(CSR_MTVAL), 0x1000);
+        assert_eq!(cpu.pc, 0);
     }
 
     #[test]
@@ -2369,8 +2779,12 @@ mod tests {
             cpu.step(),
             StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, fmvdx as u64))
         );
-        // pc stays at the faulting instruction
-        assert_eq!(cpu.pc, 0x1000);
+        // Round 6a: the trap is taken — mepc is the faulting
+        // instruction, pc is the handler (mtvec, 0 by default).
+        assert_eq!(cpu.csrs.raw(CSR_MEPC), 0x1000);
+        assert_eq!(cpu.csrs.raw(CSR_MCAUSE), 2);
+        assert_eq!(cpu.csrs.raw(CSR_MTVAL), fmvdx as u64);
+        assert_eq!(cpu.pc, 0);
         // run() stops on the trap
         let mut cpu = cpu_with(&[fmvdx]);
         assert_eq!(
@@ -3128,11 +3542,16 @@ mod tests {
     }
 
     #[test]
-    fn compressed_ebreak_advances_by_two() {
+    fn compressed_ebreak_taken_as_trap() {
+        // Round 6a: c.ebreak is a taken trap (not a pc+2 advance) —
+        // mepc is the halfword's address, mcause 3, pc the handler.
         let bytes = halves_to_bytes(&[0x9002]); // c.ebreak
         let mut cpu = cpu_with_bytes(&bytes);
         assert_eq!(cpu.step(), StepOutcome::Ebreak);
-        assert_eq!(cpu.pc, 0x1002);
+        assert_eq!(cpu.csrs.raw(CSR_MEPC), 0x1000);
+        assert_eq!(cpu.csrs.raw(CSR_MCAUSE), 3);
+        assert_eq!(cpu.csrs.raw(CSR_MTVAL), 0x1000);
+        assert_eq!(cpu.pc, 0);
     }
 
     #[test]
@@ -3147,7 +3566,10 @@ mod tests {
             cpu.step(),
             StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, 0x2002))
         );
-        assert_eq!(cpu.pc, 0x1000);
+        // Round 6a: the trap is taken — mepc is the faulting
+        // halfword, pc is the handler (mtvec, 0 by default).
+        assert_eq!(cpu.csrs.raw(CSR_MEPC), 0x1000);
+        assert_eq!(cpu.pc, 0);
         // All-zero halfword: permanently reserved.
         let bytes = halves_to_bytes(&[0x0000]);
         let mut cpu = cpu_with_bytes(&bytes);
@@ -3634,6 +4056,481 @@ mod tests {
                 TrapKind::IllegalInstruction,
                 enc_fp(0x79, 0, 2, 0, 1) as u64
             ))
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Round 6a: trap machinery, interrupts, WFI, Sv39 integration
+    // ------------------------------------------------------------------
+
+    /// MRET / SRET / WFI / SFENCE.VMA encodings (SYSTEM, funct3 0).
+    const MRET: u32 = 0x3020_0073;
+    const SRET: u32 = 0x1020_0073;
+    const WFI: u32 = 0x1050_0073;
+    const SFENCE_VMA: u32 = 0x1200_0073;
+
+    #[test]
+    fn trap_entry_m_mode_direct() {
+        // M-mode, MIE=1, mtvec direct 0x8000: an illegal instruction
+        // writes mepc/mcause/mtval, saves MPP=M and MPIE=1, clears
+        // MIE, and jumps to the handler. The faulting instruction
+        // does not retire.
+        let fmvdx = enc_fp(0x79, 0, 2, 0, 1);
+        let mut cpu = cpu_with(&[fmvdx]);
+        cpu.csrs.raw_write(CSR_MTVEC, 0x8000);
+        cpu.csrs.raw_write(CSR_MSTATUS, MSTATUS_MIE);
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, fmvdx as u64))
+        );
+        assert_eq!(cpu.csrs.raw(CSR_MEPC), 0x1000);
+        assert_eq!(cpu.csrs.raw(CSR_MCAUSE), 2);
+        assert_eq!(cpu.csrs.raw(CSR_MTVAL), fmvdx as u64);
+        assert_eq!(cpu.pc, 0x8000);
+        assert_eq!(cpu.privilege, PrivilegeMode::Machine);
+        let ms = cpu.csrs.raw(CSR_MSTATUS);
+        assert_eq!(ms & MSTATUS_MPP_MASK, 3u64 << MSTATUS_MPP_SHIFT);
+        assert_ne!(ms & MSTATUS_MPIE, 0);
+        assert_eq!(ms & MSTATUS_MIE, 0);
+        assert_eq!(cpu.instret, 0);
+    }
+
+    #[test]
+    fn trap_entry_from_s_saves_mpp() {
+        // From S-mode with SIE=1: MPP=S, MPIE=old MIE (0 here), and
+        // the S bits (SIE/SPIE/SPP) are untouched by an M trap.
+        let fmvdx = enc_fp(0x79, 0, 2, 0, 1);
+        let mut cpu = cpu_with(&[fmvdx]);
+        cpu.privilege = PrivilegeMode::Supervisor;
+        cpu.csrs.raw_write(CSR_MTVEC, 0x8000);
+        cpu.csrs.raw_write(CSR_MSTATUS, MSTATUS_SIE);
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, fmvdx as u64))
+        );
+        assert_eq!(cpu.privilege, PrivilegeMode::Machine);
+        assert_eq!(cpu.pc, 0x8000);
+        let ms = cpu.csrs.raw(CSR_MSTATUS);
+        assert_eq!(ms & MSTATUS_MPP_MASK, 1u64 << MSTATUS_MPP_SHIFT);
+        assert_eq!(ms & MSTATUS_MPIE, 0);
+        assert_ne!(ms & MSTATUS_SIE, 0);
+    }
+
+    #[test]
+    fn trap_vectored_tvec_only_for_interrupts() {
+        // Vectored mtvec (mode 1): exceptions still go to the base...
+        let fmvdx = enc_fp(0x79, 0, 2, 0, 1);
+        let mut cpu = cpu_with(&[fmvdx]);
+        cpu.csrs.raw_write(CSR_MTVEC, 0x8000 | 1);
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, fmvdx as u64))
+        );
+        assert_eq!(cpu.pc, 0x8000);
+        // ...but interrupts go to base + 4*cause.
+        let mut cpu = cpu_with(&[enc_i(0, 0, 0, 1, 0x13)]);
+        cpu.csrs.raw_write(CSR_MTVEC, 0x8000 | 1);
+        cpu.csrs.raw_write(CSR_MSTATUS, MSTATUS_MIE);
+        cpu.csrs.raw_write(CSR_MIE, MIP_MTIP);
+        cpu.set_interrupt_pending(MIP_MTIP, true);
+        assert_eq!(cpu.step(), StepOutcome::Interrupt(7));
+        assert_eq!(cpu.pc, 0x8000 + 4 * 7);
+        assert_eq!(cpu.csrs.raw(CSR_MCAUSE), (1u64 << 63) | 7);
+        assert_eq!(cpu.csrs.raw(CSR_MEPC), 0x1000); // not yet executed
+        assert_eq!(cpu.csrs.raw(CSR_MTVAL), 0);
+    }
+
+    #[test]
+    fn mret_restores_privilege_pc_and_mie() {
+        // MPP=U, MPIE=1, MIE=0, mepc=0x2000: MRET returns to U at
+        // 0x2000 with MIE=1, MPIE=1, MPP=U.
+        let mut cpu = cpu_with(&[MRET]);
+        cpu.csrs.raw_write(CSR_MSTATUS, MSTATUS_MPIE);
+        cpu.csrs.raw_write(CSR_MEPC, 0x2000);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.privilege, PrivilegeMode::User);
+        assert_eq!(cpu.pc, 0x2000);
+        let ms = cpu.csrs.raw(CSR_MSTATUS);
+        assert_ne!(ms & MSTATUS_MIE, 0);
+        assert_ne!(ms & MSTATUS_MPIE, 0);
+        assert_eq!(ms & MSTATUS_MPP_MASK, 0);
+        // MPP=S returns to S; MPIE=0 leaves MIE=0.
+        let mut cpu = cpu_with(&[MRET]);
+        cpu.csrs.raw_write(CSR_MSTATUS, 1u64 << MSTATUS_MPP_SHIFT);
+        cpu.csrs.raw_write(CSR_MEPC, 0x3000);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.privilege, PrivilegeMode::Supervisor);
+        assert_eq!(cpu.pc, 0x3000);
+        assert_eq!(cpu.csrs.raw(CSR_MSTATUS) & MSTATUS_MIE, 0);
+        // MRET from S-mode is an illegal instruction (taken to M).
+        let mut cpu = cpu_with(&[MRET]);
+        cpu.privilege = PrivilegeMode::Supervisor;
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, MRET as u64))
+        );
+        assert_eq!(cpu.csrs.raw(CSR_MCAUSE), 2);
+    }
+
+    #[test]
+    fn sret_restores_privilege_pc_and_sie() {
+        // SPP=S, SPIE=1, SIE=0, sepc=0x3000: SRET returns to S at
+        // 0x3000 with SIE=1, SPIE=1, SPP=U.
+        let mut cpu = cpu_with(&[SRET]);
+        cpu.privilege = PrivilegeMode::Supervisor;
+        cpu.csrs
+            .raw_write(CSR_MSTATUS, MSTATUS_SPIE | (1u64 << MSTATUS_SPP_SHIFT));
+        cpu.csrs.raw_write(CSR_SEPC, 0x3000);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.privilege, PrivilegeMode::Supervisor);
+        assert_eq!(cpu.pc, 0x3000);
+        let ms = cpu.csrs.raw(CSR_MSTATUS);
+        assert_ne!(ms & MSTATUS_SIE, 0);
+        assert_ne!(ms & MSTATUS_SPIE, 0);
+        assert_eq!(ms & (1 << MSTATUS_SPP_SHIFT), 0);
+        // SPP=U returns to U.
+        let mut cpu = cpu_with(&[SRET]);
+        cpu.privilege = PrivilegeMode::Supervisor;
+        cpu.csrs.raw_write(CSR_MSTATUS, 0);
+        cpu.csrs.raw_write(CSR_SEPC, 0x4000);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.privilege, PrivilegeMode::User);
+        assert_eq!(cpu.pc, 0x4000);
+        // SRET from U-mode is an illegal instruction.
+        let mut cpu = cpu_with(&[SRET]);
+        cpu.privilege = PrivilegeMode::User;
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, SRET as u64))
+        );
+    }
+
+    #[test]
+    fn delegation_to_s_mode() {
+        // medeleg bit 2 (illegal instruction) set: an S-mode illegal
+        // instruction traps to S (stvec), not M.
+        let fmvdx = enc_fp(0x79, 0, 2, 0, 1);
+        let mut cpu = cpu_with(&[fmvdx]);
+        cpu.privilege = PrivilegeMode::Supervisor;
+        cpu.csrs.raw_write(CSR_MEDELEG, 1 << 2);
+        cpu.csrs.raw_write(CSR_STVEC, 0x9000);
+        cpu.csrs.raw_write(CSR_MTVEC, 0x8000);
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, fmvdx as u64))
+        );
+        assert_eq!(cpu.csrs.raw(CSR_SEPC), 0x1000);
+        assert_eq!(cpu.csrs.raw(CSR_SCAUSE), 2);
+        assert_eq!(cpu.csrs.raw(CSR_STVAL), fmvdx as u64);
+        assert_eq!(cpu.csrs.raw(CSR_MEPC), 0); // M untouched
+        assert_eq!(cpu.privilege, PrivilegeMode::Supervisor);
+        assert_eq!(cpu.pc, 0x9000);
+        assert_ne!(cpu.csrs.raw(CSR_MSTATUS) & (1 << MSTATUS_SPP_SHIFT), 0); // SPP=S
+                                                                             // Same trap with the medeleg bit clear goes to M.
+        let mut cpu = cpu_with(&[fmvdx]);
+        cpu.privilege = PrivilegeMode::Supervisor;
+        cpu.csrs.raw_write(CSR_MEDELEG, 0);
+        cpu.csrs.raw_write(CSR_STVEC, 0x9000);
+        cpu.csrs.raw_write(CSR_MTVEC, 0x8000);
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, fmvdx as u64))
+        );
+        assert_eq!(cpu.csrs.raw(CSR_MEPC), 0x1000);
+        assert_eq!(cpu.privilege, PrivilegeMode::Machine);
+        assert_eq!(cpu.pc, 0x8000);
+        // ECALL-U with medeleg bit 8 set traps to S (scause 8).
+        let mut cpu = cpu_with(&[0x0000_0073]);
+        cpu.privilege = PrivilegeMode::User;
+        cpu.csrs.raw_write(CSR_MEDELEG, 1 << 8);
+        cpu.csrs.raw_write(CSR_STVEC, 0x9000);
+        assert_eq!(cpu.step(), StepOutcome::Ecall(TrapKind::EcallU));
+        assert_eq!(cpu.csrs.raw(CSR_SEPC), 0x1000);
+        assert_eq!(cpu.csrs.raw(CSR_SCAUSE), 8);
+        assert_eq!(cpu.privilege, PrivilegeMode::Supervisor);
+        assert_eq!(cpu.pc, 0x9000);
+        // A delegated timer interrupt (mideleg bit 7) goes to S.
+        let mut cpu = cpu_with(&[enc_i(0, 0, 0, 1, 0x13)]);
+        cpu.privilege = PrivilegeMode::Supervisor;
+        cpu.csrs.raw_write(CSR_MIDELEG, 1 << 7);
+        cpu.csrs.raw_write(CSR_STVEC, 0x9000);
+        cpu.csrs.raw_write(CSR_MSTATUS, MSTATUS_SIE);
+        cpu.csrs.raw_write(CSR_MIE, MIP_MTIP);
+        cpu.set_interrupt_pending(MIP_MTIP, true);
+        assert_eq!(cpu.step(), StepOutcome::Interrupt(7));
+        assert_eq!(cpu.csrs.raw(CSR_SEPC), 0x1000);
+        assert_eq!(cpu.csrs.raw(CSR_SCAUSE), (1u64 << 63) | 7);
+        assert_eq!(cpu.privilege, PrivilegeMode::Supervisor);
+        assert_eq!(cpu.pc, 0x9000);
+    }
+
+    #[test]
+    fn interrupt_priority_mei_first() {
+        // All six pending + enabled in M-mode with MIE=1: taken in
+        // the spec order MEI(11) > MSI(3) > MTI(7) > SEI(9) > SSI(1)
+        // > STI(5). An illegal instruction sits at pc so the run
+        // ends in a trap once no interrupt is left.
+        let fmvdx = enc_fp(0x79, 0, 2, 0, 1);
+        let mut cpu = cpu_with(&[fmvdx]);
+        cpu.csrs.raw_write(CSR_MTVEC, 0x8000);
+        cpu.csrs.raw_write(
+            CSR_MIE,
+            MIP_MEIP | MIP_MSIP | MIP_MTIP | MIP_SEIP | MIP_SSIP | MIP_STIP,
+        );
+        cpu.set_interrupt_pending(
+            MIP_MEIP | MIP_MSIP | MIP_MTIP | MIP_SEIP | MIP_SSIP | MIP_STIP,
+            true,
+        );
+        let mut order = Vec::new();
+        for _ in 0..6 {
+            cpu.csrs.raw_write(CSR_MSTATUS, MSTATUS_MIE);
+            cpu.pc = 0x1000;
+            match cpu.step() {
+                StepOutcome::Interrupt(cause) => {
+                    // Clear the taken bit (bit == 1 << cause).
+                    cpu.set_interrupt_pending(1u64 << cause, false);
+                    order.push(cause);
+                }
+                other => panic!("expected an interrupt, got {other:?}"),
+            }
+        }
+        assert_eq!(order, vec![11, 3, 7, 9, 1, 5]);
+        // No interrupt left: the illegal instruction traps.
+        cpu.csrs.raw_write(CSR_MSTATUS, MSTATUS_MIE);
+        cpu.pc = 0x1000;
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, fmvdx as u64))
+        );
+    }
+
+    #[test]
+    fn interrupt_masking_and_take_rules() {
+        // A pending interrupt whose mie bit is clear is not taken,
+        // and a lower-priority enabled one is taken instead.
+        let mut cpu = cpu_with(&[enc_i(0, 0, 0, 1, 0x13)]);
+        cpu.csrs.raw_write(CSR_MTVEC, 0x8000);
+        cpu.csrs.raw_write(CSR_MSTATUS, MSTATUS_MIE);
+        cpu.csrs.raw_write(CSR_MIE, MIP_STIP); // MTI masked out
+        cpu.set_interrupt_pending(MIP_MTIP | MIP_STIP, true);
+        assert_eq!(cpu.step(), StepOutcome::Interrupt(5));
+        // Nothing pending+enabled: the instruction executes.
+        let mut cpu = cpu_with(&[enc_i(0, 0, 0, 1, 0x13)]);
+        cpu.csrs.raw_write(CSR_MSTATUS, MSTATUS_MIE);
+        cpu.csrs.raw_write(CSR_MIE, 0);
+        cpu.set_interrupt_pending(MIP_MTIP, true);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        // M-mode with MIE=0: no interrupt is taken.
+        let mut cpu = cpu_with(&[enc_i(0, 0, 0, 1, 0x13)]);
+        cpu.csrs.raw_write(CSR_MSTATUS, 0);
+        cpu.csrs.raw_write(CSR_MIE, MIP_MTIP);
+        cpu.set_interrupt_pending(MIP_MTIP, true);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        // S-mode, SIE=0, MIE=1: a non-delegated MTI is taken to M
+        // regardless of MIE (current privilege is below the target).
+        let mut cpu = cpu_with(&[enc_i(0, 0, 0, 1, 0x13)]);
+        cpu.privilege = PrivilegeMode::Supervisor;
+        cpu.csrs.raw_write(CSR_MTVEC, 0x8000);
+        cpu.csrs.raw_write(CSR_MSTATUS, 0);
+        cpu.csrs.raw_write(CSR_MIE, MIP_MTIP);
+        cpu.set_interrupt_pending(MIP_MTIP, true);
+        assert_eq!(cpu.step(), StepOutcome::Interrupt(7));
+        assert_eq!(cpu.privilege, PrivilegeMode::Machine);
+        assert_eq!(cpu.pc, 0x8000);
+        // S-mode, SIE=0: a delegated STI is NOT taken (its target is
+        // S and SIE is clear).
+        let mut cpu = cpu_with(&[enc_i(0, 0, 0, 1, 0x13)]);
+        cpu.privilege = PrivilegeMode::Supervisor;
+        cpu.csrs.raw_write(CSR_MIDELEG, 1 << 5);
+        cpu.csrs.raw_write(CSR_MSTATUS, 0);
+        cpu.csrs.raw_write(CSR_MIE, MIP_STIP);
+        cpu.set_interrupt_pending(MIP_STIP, true);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        // U-mode, SIE=0 and MIE=0: a delegated STI is still taken to
+        // S (U is below both targets).
+        let mut cpu = cpu_with(&[enc_i(0, 0, 0, 1, 0x13)]);
+        cpu.privilege = PrivilegeMode::User;
+        cpu.csrs.raw_write(CSR_MIDELEG, 1 << 5);
+        cpu.csrs.raw_write(CSR_STVEC, 0x9000);
+        cpu.csrs.raw_write(CSR_MSTATUS, 0);
+        cpu.csrs.raw_write(CSR_MIE, MIP_STIP);
+        cpu.set_interrupt_pending(MIP_STIP, true);
+        assert_eq!(cpu.step(), StepOutcome::Interrupt(5));
+        assert_eq!(cpu.privilege, PrivilegeMode::Supervisor);
+        assert_eq!(cpu.pc, 0x9000);
+        // SSIP set through the sip CSR (not raw MIP) still fires.
+        let mut cpu = cpu_with(&[enc_i(0, 0, 0, 1, 0x13)]);
+        cpu.csrs.raw_write(CSR_MTVEC, 0x8000);
+        cpu.csrs.raw_write(CSR_MSTATUS, MSTATUS_MIE);
+        cpu.csrs.raw_write(CSR_MIE, MIP_SSIP);
+        cpu.csrs.write(CSR_SIP, MIP_SSIP);
+        assert_eq!(cpu.step(), StepOutcome::Interrupt(1));
+    }
+
+    #[test]
+    fn wfi_sleeps_until_interrupt() {
+        // WFI at 0x1000, addi at 0x1004. M-mode, MIE=1, MTI enabled.
+        let mut cpu = cpu_with(&[WFI, enc_i(1, 0, 0, 1, 0x13)]);
+        cpu.csrs.raw_write(CSR_MTVEC, 0x8000);
+        cpu.csrs.raw_write(CSR_MSTATUS, MSTATUS_MIE);
+        cpu.csrs.raw_write(CSR_MIE, MIP_MTIP);
+        assert_eq!(cpu.step(), StepOutcome::Ran); // WFI executes
+        assert_eq!(cpu.pc, 0x1004);
+        assert!(cpu.wfi);
+        assert_eq!(cpu.step(), StepOutcome::Waiting); // asleep
+        assert_eq!(cpu.pc, 0x1004);
+        assert_eq!(cpu.instret, 1);
+        assert_eq!(cpu.step(), StepOutcome::Waiting); // still asleep
+        cpu.set_interrupt_pending(MIP_MTIP, true);
+        assert_eq!(cpu.step(), StepOutcome::Interrupt(7));
+        assert!(!cpu.wfi);
+        assert_eq!(cpu.pc, 0x8000);
+        assert_eq!(cpu.csrs.raw(CSR_MEPC), 0x1004); // next instruction
+        assert_eq!(cpu.csrs.raw(CSR_MCAUSE), (1u64 << 63) | 7);
+    }
+
+    #[test]
+    fn wfi_wakes_without_taking_when_masked() {
+        // WFI wakes on any enabled pending interrupt, even one that
+        // cannot be taken right now (M-mode, MIE=0): execution
+        // resumes at the next instruction without taking it.
+        let mut cpu = cpu_with(&[WFI, enc_i(1, 0, 0, 1, 0x13)]);
+        cpu.csrs.raw_write(CSR_MSTATUS, 0); // MIE=0
+        cpu.csrs.raw_write(CSR_MIE, MIP_MTIP);
+        cpu.set_interrupt_pending(MIP_MTIP, true);
+        assert_eq!(cpu.step(), StepOutcome::Ran); // WFI executes
+        assert!(cpu.wfi);
+        assert_eq!(cpu.step(), StepOutcome::Ran); // wakes, runs addi
+        assert!(!cpu.wfi);
+        assert_eq!(cpu.pc, 0x1008);
+        assert_eq!(cpu.reg(1), 1);
+    }
+
+    #[test]
+    fn sfence_vma_is_a_noop() {
+        // sfence.vma with rs1/rs2 set executes and advances pc.
+        let mut cpu = cpu_with(&[0x1220_8073]); // sfence.vma x1, x2
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.pc, 0x1004);
+        // Legal in S-mode too...
+        let mut cpu = cpu_with(&[SFENCE_VMA]);
+        cpu.privilege = PrivilegeMode::Supervisor;
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        // ...but illegal in U-mode.
+        let mut cpu = cpu_with(&[SFENCE_VMA]);
+        cpu.privilege = PrivilegeMode::User;
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, SFENCE_VMA as u64))
+        );
+    }
+
+    #[test]
+    fn ecall_taken_as_trap_and_bridge_return() {
+        // The user-mode syscall bridge's path: ECALL-U is taken
+        // (mepc = the ECALL, MPP = U), then return_from_ecall
+        // advances past it and restores U-mode.
+        let mut cpu = cpu_with(&[0x0000_0073, enc_i(1, 0, 0, 1, 0x13)]);
+        cpu.privilege = PrivilegeMode::User;
+        cpu.csrs.raw_write(CSR_MTVEC, 0x8000);
+        assert_eq!(cpu.step(), StepOutcome::Ecall(TrapKind::EcallU));
+        assert_eq!(cpu.csrs.raw(CSR_MEPC), 0x1000);
+        assert_eq!(cpu.privilege, PrivilegeMode::Machine);
+        assert_eq!(cpu.pc, 0x8000);
+        cpu.return_from_ecall();
+        assert_eq!(cpu.privilege, PrivilegeMode::User);
+        assert_eq!(cpu.pc, 0x1004);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(1), 1);
+    }
+
+    /// A CPU over an Sv39 bus: physical memory with page tables that
+    /// identity-map the code page (VA 0x1000 -> PA 0x1000, V|R|W|X)
+    /// and map VA 0x4000_0000 -> PA 0x2000 (V|R|W) through a second
+    /// 3-level chain. S-mode, satp = Sv39 root PPN 3, mtvec 0x8000.
+    /// Pages are S-only (no U bit), so no SUM is needed.
+    fn cpu_sv39(code: &[u32]) -> Cpu<Sv39Memory<FlatMemory>> {
+        let mut phys = FlatMemory::new(0, 0x10000);
+        let mut bytes = Vec::new();
+        for w in code {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        assert!(phys.write_bytes(0x1000, &bytes));
+        let w = |m: &mut FlatMemory, addr: u64, v: u64| {
+            m.write_u64(addr, v).unwrap();
+        };
+        w(&mut phys, 0x3000, (4u64 << 10) | 1); // root[0] -> L1
+        w(&mut phys, 0x3008, (6u64 << 10) | 1); // root[1] -> L1b
+        w(&mut phys, 0x4000, (5u64 << 10) | 1); // L1[0] -> L0
+        w(&mut phys, 0x5008, (1u64 << 10) | 0xf); // L0[1] -> PA 0x1000, V|R|W|X
+        w(&mut phys, 0x5010, (2u64 << 10) | 0x7); // L0[2] -> PA 0x2000, V|R|W
+        w(&mut phys, 0x6000, (7u64 << 10) | 1); // L1b[0] -> L0b
+        w(&mut phys, 0x7000, (2u64 << 10) | 0x7); // L0b[0] -> PA 0x2000
+        w(&mut phys, 0x2000, 0x1234_5678_9abc_def0); // data at PA 0x2000
+        let mut cpu = Cpu::new(Sv39Memory::new(phys));
+        cpu.pc = 0x1000;
+        cpu.privilege = PrivilegeMode::Supervisor;
+        cpu.csrs.raw_write(CSR_SATP, (8u64 << 60) | 3);
+        cpu.csrs.raw_write(CSR_MTVEC, 0x8000);
+        cpu
+    }
+
+    #[test]
+    fn sv39_fetch_and_load_through_translation() {
+        // lui x10, 0x40000 (x10 = 0x4000_0000); ld x1, 0(x10).
+        let mut cpu = cpu_sv39(&[enc_u(0x40000, 10, 0x37), enc_i(0, 10, 3, 1, 0x03)]);
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        assert_eq!(cpu.reg(1), 0x1234_5678_9abc_def0);
+    }
+
+    #[test]
+    fn sv39_page_fault_trap_entry() {
+        // lui x10, 0x50000 (x10 = 0x5000_0000, unmapped: L1b[0x80]
+        // is 0); ld x1, 0(x10) faults as a load page fault, taken to
+        // M with mtval = the faulting VA.
+        let mut cpu = cpu_sv39(&[enc_u(0x50000, 10, 0x37), enc_i(0, 10, 3, 1, 0x03)]);
+        assert_eq!(
+            cpu.run(2),
+            RunOutcome::Trapped(Trap::new(TrapKind::LoadPageFault, 0x5000_0000))
+        );
+        assert_eq!(cpu.csrs.raw(CSR_MEPC), 0x1004);
+        assert_eq!(cpu.csrs.raw(CSR_MCAUSE), 13);
+        assert_eq!(cpu.csrs.raw(CSR_MTVAL), 0x5000_0000);
+        assert_eq!(cpu.pc, 0x8000);
+    }
+
+    #[test]
+    fn sv39_fetch_from_non_x_page_faults() {
+        // Code at VA 0x1000 is X; point pc at VA 0x2000 (mapped
+        // V|R|W, no X) instead: the fetch faults as an instruction
+        // page fault.
+        let mut cpu = cpu_sv39(&[enc_i(0, 0, 0, 1, 0x13)]);
+        cpu.pc = 0x2000;
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::InstructionPageFault, 0x2000))
+        );
+        assert_eq!(cpu.csrs.raw(CSR_MCAUSE), 12);
+    }
+
+    #[test]
+    fn sv39_satp_warl_rejects_sv57_through_cpu() {
+        // Start Bare, try to enable Sv57 via csrrw: the WARL write
+        // is ignored, satp stays 0, and a load from 0x4000_0000
+        // faults as a physical access fault (not a translated load).
+        let mut cpu = cpu_sv39(&[
+            enc_i(CSR_SATP as i32, 2, 1, 1, 0x73), // csrrw x1, satp, x2
+            enc_u(0x40000, 10, 0x37),              // lui x10, 0x40000
+            enc_i(0, 10, 3, 1, 0x03),              // ld x1, 0(x10)
+        ]);
+        cpu.csrs.raw_write(CSR_SATP, 0); // Bare
+        cpu.set_reg(2, 10u64 << 60); // Sv57
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.csrs.raw(CSR_SATP), 0); // write ignored
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::LoadAccessFault, 0x4000_0000))
         );
     }
 

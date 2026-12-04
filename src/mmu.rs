@@ -91,6 +91,15 @@ pub trait MemoryBus {
     fn fetch_u16(&mut self, addr: u64) -> Result<u16, Trap> {
         self.read_u16(addr)
     }
+
+    /// Update the virtual-memory state used for translation: `satp`,
+    /// the current privilege (WARL encoding: 0 = U, 1 = S, 3 = M),
+    /// and the mstatus SUM/MXR bits. Default: no-op — only
+    /// translating buses ([`Sv39Memory`]) use it. The CPU calls this
+    /// at the top of every step, so state changed by the previous
+    /// instruction (a CSR write, trap entry, or trap return) is
+    /// visible to the next fetch.
+    fn set_vm_state(&mut self, _satp: u64, _privilege: u64, _sum: bool, _mxr: bool) {}
 }
 
 /// Page permissions for [`FlatMemory`].
@@ -312,6 +321,349 @@ impl MemoryBus for FlatMemory {
     fn write_u64(&mut self, addr: u64, value: u64) -> Result<(), Trap> {
         self.store::<8>(addr, value.to_le_bytes())
     }
+
+    /// A fetch is not a load: an unmapped or misaligned fetch faults
+    /// as an instruction access / instruction address-misaligned trap,
+    /// not a load trap. (The CPU used to do this mapping itself and
+    /// discarded the bus trap; now the bus reports the right kind and
+    /// the CPU propagates it, so an Sv39 fetch page fault survives.)
+    /// Permission is still the read permission — a fetch does not
+    /// demand the exec bit here (unchanged from Round 1: code pages
+    /// are mapped R+X by the loader, and user-mode behaviour is
+    /// identical).
+    fn fetch_u16(&mut self, addr: u64) -> Result<u16, Trap> {
+        self.read_u16(addr).map_err(|t| match t.kind {
+            TrapKind::LoadAccessFault => Trap::new(TrapKind::InstructionAccessFault, t.tval),
+            TrapKind::LoadAddressMisaligned => {
+                Trap::new(TrapKind::InstructionAddressMisaligned, t.tval)
+            }
+            _ => t,
+        })
+    }
+
+    fn fetch_u32(&mut self, addr: u64) -> Result<u32, Trap> {
+        self.read_u32(addr).map_err(|t| match t.kind {
+            TrapKind::LoadAccessFault => Trap::new(TrapKind::InstructionAccessFault, t.tval),
+            TrapKind::LoadAddressMisaligned => {
+                Trap::new(TrapKind::InstructionAddressMisaligned, t.tval)
+            }
+            _ => t,
+        })
+    }
+}
+
+/// What an access is for: selects the fault kind and the permission
+/// checks in the Sv39 walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccessKind {
+    Load,
+    Store,
+    Fetch,
+}
+
+impl AccessKind {
+    /// The page-fault kind for this access.
+    fn page_fault(self) -> TrapKind {
+        match self {
+            AccessKind::Load => TrapKind::LoadPageFault,
+            AccessKind::Store => TrapKind::StorePageFault,
+            AccessKind::Fetch => TrapKind::InstructionPageFault,
+        }
+    }
+
+    /// The access-fault kind for this access (a PTE read that faults,
+    /// or a physical access that faults after translation).
+    fn access_fault(self) -> TrapKind {
+        match self {
+            AccessKind::Load => TrapKind::LoadAccessFault,
+            AccessKind::Store => TrapKind::StoreAccessFault,
+            AccessKind::Fetch => TrapKind::InstructionAccessFault,
+        }
+    }
+
+    /// The address-misaligned kind for this access.
+    fn misaligned(self) -> TrapKind {
+        match self {
+            AccessKind::Load => TrapKind::LoadAddressMisaligned,
+            AccessKind::Store => TrapKind::StoreAddressMisaligned,
+            AccessKind::Fetch => TrapKind::InstructionAddressMisaligned,
+        }
+    }
+}
+
+/// Sv39 translation over a physical bus.
+///
+/// `Sv39Memory<B>` wraps a physical [`MemoryBus`] and translates
+/// every access through the 3-level page tables named by `satp`
+/// (mode 8 = Sv39; mode 0 = Bare passthrough). The translation state
+/// (satp, privilege, SUM/MXR) is pushed in by the CPU via
+/// [`MemoryBus::set_vm_state`] at the top of every step; until then
+/// the wrapper starts in Bare M-mode (identity, no translation).
+///
+/// Walk (ported from the proven core's `translate`, with the fixes
+/// and additions below):
+/// * A PTE is invalid if V=0, or if W=1 but R=0 (reserved). A
+///   non-leaf (pointer) PTE has R=W=X=0 and V=1 — that is VALID and
+///   must descend, not fault (proven-core fix #17: the old check
+///   `!v || (!r && !w)` faulted on every non-leaf PTE).
+/// * 1 GiB (level 2) and 2 MiB (level 1) superpages: the low PPN bits
+///   must be 0 (18 bits for 1 GiB, 9 for 2 MiB) or the walk faults —
+///   the proven core computed the address but never checked.
+/// * Permission rules: U-mode can only touch U pages; S-mode cannot
+///   touch U pages unless SUM (loads/stores only — an S-mode fetch
+///   from a U page always faults); execute needs X; store needs W;
+///   MXR allows loads from X pages. The proven core checked none of
+///   the U/SUM/MXR rules.
+/// * A/D bits are set in the PTE on access (A on any access, D on
+///   stores) and written back through the bus; a missing A bit never
+///   faults (as in the proven core).
+/// * A faulting PTE read, or a physical access that faults after
+///   translation, becomes an access fault with `tval` = the faulting
+///   virtual address; a bad PTE or permission becomes a page fault
+///   with `tval` = the VA. Non-canonical VAs (bits [63:39] != bit 38)
+///   fault as page faults.
+pub struct Sv39Memory<B: MemoryBus> {
+    inner: B,
+    satp: u64,
+    /// WARL privilege encoding: 0 = U, 1 = S, 3 = M.
+    privilege: u64,
+    sum: bool,
+    mxr: bool,
+}
+
+impl<B: MemoryBus> Sv39Memory<B> {
+    pub fn new(inner: B) -> Self {
+        Self {
+            inner,
+            satp: 0,
+            privilege: 3,
+            sum: false,
+            mxr: false,
+        }
+    }
+
+    /// The wrapped physical bus.
+    pub fn inner(&mut self) -> &mut B {
+        &mut self.inner
+    }
+
+    /// Unwrap, returning the physical bus.
+    pub fn into_inner(self) -> B {
+        self.inner
+    }
+
+    fn vm_enabled(&self) -> bool {
+        self.privilege != 3 && (self.satp >> 60) & 0xf == 8
+    }
+
+    /// Alignment check on the virtual address, before translation
+    /// (so `tval` is the VA, not the translated PA).
+    fn check_align(&self, addr: u64, len: u64, kind: AccessKind) -> Result<(), Trap> {
+        if len > 1 && !addr.is_multiple_of(len) {
+            return Err(Trap::new(kind.misaligned(), addr));
+        }
+        Ok(())
+    }
+
+    /// Translate `va` for `kind`, or return the page fault.
+    fn translate(&mut self, va: u64, kind: AccessKind) -> Result<u64, Trap> {
+        if !self.vm_enabled() {
+            return Ok(va);
+        }
+        // Sv39 canonical-address check: bits [63:39] must equal bit 38.
+        if crate::decode::sext(va, 39) != va {
+            return Err(Trap::new(kind.page_fault(), va));
+        }
+        // Sv39: 3 levels, 9 bits each, 4 KiB pages.
+        let ppn = self.satp & 0x0000_00ff_ffff_ffff;
+        let mut pte_addr = ppn * 4096;
+        let vpn = [(va >> 12) & 0x1ff, (va >> 21) & 0x1ff, (va >> 30) & 0x1ff];
+        let mut level = 2i32;
+        loop {
+            let pte = match self.inner.read_u64(pte_addr + vpn[level as usize] * 8) {
+                Ok(p) => p,
+                Err(_) => return Err(Trap::new(kind.access_fault(), va)),
+            };
+            let v = pte & 1 != 0;
+            let r = pte & 2 != 0;
+            let w = pte & 4 != 0;
+            let x = pte & 8 != 0;
+            let u = pte & 16 != 0;
+            // A PTE is invalid if V=0, or if W=1 but R=0 (reserved).
+            // A non-leaf (pointer) PTE has R=W=X=0 and V=1 — valid.
+            if !v || (!r && w) {
+                return Err(Trap::new(kind.page_fault(), va));
+            }
+            if r || x {
+                // Leaf PTE.
+                let ppn_leaf = (pte >> 10) & 0x00ff_ffff_ffff;
+                let pa = match level {
+                    2 => {
+                        // 1 GiB superpage: low 18 PPN bits must be 0.
+                        if ppn_leaf & 0x3ffff != 0 {
+                            return Err(Trap::new(kind.page_fault(), va));
+                        }
+                        ((ppn_leaf & !0x3ffff) << 12) | (va & 0x3fff_ffff)
+                    }
+                    1 => {
+                        // 2 MiB superpage: low 9 PPN bits must be 0.
+                        if ppn_leaf & 0x1ff != 0 {
+                            return Err(Trap::new(kind.page_fault(), va));
+                        }
+                        ((ppn_leaf & !0x1ff) << 12) | (va & 0x1f_ffff)
+                    }
+                    _ => (ppn_leaf << 12) | (va & 0xfff),
+                };
+                // Permission checks.
+                match kind {
+                    AccessKind::Fetch => {
+                        if !x {
+                            return Err(Trap::new(kind.page_fault(), va));
+                        }
+                        // S-mode may never fetch from a U page (SUM
+                        // covers loads/stores only).
+                        if self.privilege == 1 && u {
+                            return Err(Trap::new(kind.page_fault(), va));
+                        }
+                        if self.privilege == 0 && !u {
+                            return Err(Trap::new(kind.page_fault(), va));
+                        }
+                    }
+                    AccessKind::Load => {
+                        // MXR allows loads from X-only pages.
+                        if !r && !(x && self.mxr) {
+                            return Err(Trap::new(kind.page_fault(), va));
+                        }
+                        if self.privilege == 0 && !u {
+                            return Err(Trap::new(kind.page_fault(), va));
+                        }
+                        if self.privilege == 1 && u && !self.sum {
+                            return Err(Trap::new(kind.page_fault(), va));
+                        }
+                    }
+                    AccessKind::Store => {
+                        if !w {
+                            return Err(Trap::new(kind.page_fault(), va));
+                        }
+                        if self.privilege == 0 && !u {
+                            return Err(Trap::new(kind.page_fault(), va));
+                        }
+                        if self.privilege == 1 && u && !self.sum {
+                            return Err(Trap::new(kind.page_fault(), va));
+                        }
+                    }
+                }
+                // A/D bits: set them (never fault on a missing A bit).
+                let mut new_pte = pte | 0x40;
+                if kind == AccessKind::Store {
+                    new_pte |= 0x80;
+                }
+                if new_pte != pte {
+                    let _ = self
+                        .inner
+                        .write_u64(pte_addr + vpn[level as usize] * 8, new_pte);
+                }
+                return Ok(pa);
+            }
+            // Non-leaf: descend; a non-leaf at level 0 is a fault.
+            if level == 0 {
+                return Err(Trap::new(kind.page_fault(), va));
+            }
+            pte_addr = ((pte >> 10) & 0x00ff_ffff_ffff) * 4096;
+            level -= 1;
+        }
+    }
+}
+
+impl<B: MemoryBus> MemoryBus for Sv39Memory<B> {
+    fn read_u8(&mut self, addr: u64) -> Result<u8, Trap> {
+        self.check_align(addr, 1, AccessKind::Load)?;
+        let pa = self.translate(addr, AccessKind::Load)?;
+        self.inner
+            .read_u8(pa)
+            .map_err(|_| Trap::new(TrapKind::LoadAccessFault, addr))
+    }
+
+    fn read_u16(&mut self, addr: u64) -> Result<u16, Trap> {
+        self.check_align(addr, 2, AccessKind::Load)?;
+        let pa = self.translate(addr, AccessKind::Load)?;
+        self.inner
+            .read_u16(pa)
+            .map_err(|_| Trap::new(TrapKind::LoadAccessFault, addr))
+    }
+
+    fn read_u32(&mut self, addr: u64) -> Result<u32, Trap> {
+        self.check_align(addr, 4, AccessKind::Load)?;
+        let pa = self.translate(addr, AccessKind::Load)?;
+        self.inner
+            .read_u32(pa)
+            .map_err(|_| Trap::new(TrapKind::LoadAccessFault, addr))
+    }
+
+    fn read_u64(&mut self, addr: u64) -> Result<u64, Trap> {
+        self.check_align(addr, 8, AccessKind::Load)?;
+        let pa = self.translate(addr, AccessKind::Load)?;
+        self.inner
+            .read_u64(pa)
+            .map_err(|_| Trap::new(TrapKind::LoadAccessFault, addr))
+    }
+
+    fn write_u8(&mut self, addr: u64, value: u8) -> Result<(), Trap> {
+        self.check_align(addr, 1, AccessKind::Store)?;
+        let pa = self.translate(addr, AccessKind::Store)?;
+        self.inner
+            .write_u8(pa, value)
+            .map_err(|_| Trap::new(TrapKind::StoreAccessFault, addr))
+    }
+
+    fn write_u16(&mut self, addr: u64, value: u16) -> Result<(), Trap> {
+        self.check_align(addr, 2, AccessKind::Store)?;
+        let pa = self.translate(addr, AccessKind::Store)?;
+        self.inner
+            .write_u16(pa, value)
+            .map_err(|_| Trap::new(TrapKind::StoreAccessFault, addr))
+    }
+
+    fn write_u32(&mut self, addr: u64, value: u32) -> Result<(), Trap> {
+        self.check_align(addr, 4, AccessKind::Store)?;
+        let pa = self.translate(addr, AccessKind::Store)?;
+        self.inner
+            .write_u32(pa, value)
+            .map_err(|_| Trap::new(TrapKind::StoreAccessFault, addr))
+    }
+
+    fn write_u64(&mut self, addr: u64, value: u64) -> Result<(), Trap> {
+        self.check_align(addr, 8, AccessKind::Store)?;
+        let pa = self.translate(addr, AccessKind::Store)?;
+        self.inner
+            .write_u64(pa, value)
+            .map_err(|_| Trap::new(TrapKind::StoreAccessFault, addr))
+    }
+
+    /// Fetch translates with the fetch permission check (X required)
+    /// and reports instruction faults, not load faults.
+    fn fetch_u16(&mut self, addr: u64) -> Result<u16, Trap> {
+        self.check_align(addr, 2, AccessKind::Fetch)?;
+        let pa = self.translate(addr, AccessKind::Fetch)?;
+        self.inner
+            .fetch_u16(pa)
+            .map_err(|_| Trap::new(TrapKind::InstructionAccessFault, addr))
+    }
+
+    fn fetch_u32(&mut self, addr: u64) -> Result<u32, Trap> {
+        self.check_align(addr, 4, AccessKind::Fetch)?;
+        let pa = self.translate(addr, AccessKind::Fetch)?;
+        self.inner
+            .fetch_u32(pa)
+            .map_err(|_| Trap::new(TrapKind::InstructionAccessFault, addr))
+    }
+
+    fn set_vm_state(&mut self, satp: u64, privilege: u64, sum: bool, mxr: bool) {
+        self.satp = satp;
+        self.privilege = privilege;
+        self.sum = sum;
+        self.mxr = mxr;
+    }
 }
 
 #[cfg(test)]
@@ -413,5 +765,269 @@ mod tests {
         assert_eq!(TrapKind::EcallM.cause(), 11);
         assert_eq!(TrapKind::LoadPageFault.cause(), 13);
         assert_eq!(TrapKind::StorePageFault.cause(), 15);
+    }
+
+    // ------------------------------------------------------------------
+    // Round 6a: Sv39
+    // ------------------------------------------------------------------
+
+    const PTE_V: u64 = 1;
+    const PTE_R: u64 = 2;
+    const PTE_W: u64 = 4;
+    const PTE_X: u64 = 8;
+    const PTE_U: u64 = 16;
+
+    fn pte(ppn: u64, flags: u64) -> u64 {
+        (ppn << 10) | flags
+    }
+
+    /// Physical memory (base 0, 64 KiB) with page tables built:
+    /// root @0x3000, L1 @0x4000, L0 @0x5000.
+    /// * VA 0x1000 -> PA 0x1000, V|R|W|X|U (full perms)
+    /// * VA 0x2000 -> PA 0x2000, V|R|W|U (no X)
+    /// * VA 0x3000 -> PA 0x9000, V|R|U (no W)
+    /// * VA 0x4000 -> PA 0xa000, V|X|U (X-only)
+    /// * VA 0x5000 -> PA 0xb000, V|R|W (no U)
+    /// * VA 0x4000_0000 -> PA 0x2000, V|R|W|U (via root[1] -> L1
+    ///   @0x6000 -> L0 @0x7000)
+    /// * VA 0x8000_0000: 2 MiB superpage, PPN 0 (via root[2] -> L1
+    ///   @0x8000, leaf at L1[0])
+    /// * VA 0xc000_0000: 1 GiB superpage, PPN 0 (leaf at root[3])
+    ///
+    /// PTEs start with A=D=0. satp = Sv39, root PPN 3.
+    fn sv39_setup() -> Sv39Memory<FlatMemory> {
+        let mut phys = FlatMemory::new(0, 0x10000);
+        let w = |m: &mut FlatMemory, addr: u64, v: u64| {
+            m.write_u64(addr, v).unwrap();
+        };
+        w(&mut phys, 0x3000, pte(4, PTE_V)); // root[0] -> L1
+        w(&mut phys, 0x3008, pte(6, PTE_V)); // root[1] -> L1b
+        w(&mut phys, 0x3010, pte(8, PTE_V)); // root[2] -> L1c
+        w(
+            &mut phys,
+            0x3018,
+            pte(0, PTE_V | PTE_R | PTE_W | PTE_X | PTE_U),
+        ); // root[3] 1 GiB leaf
+        w(&mut phys, 0x4000, pte(5, PTE_V)); // L1[0] -> L0
+        w(
+            &mut phys,
+            0x5008,
+            pte(1, PTE_V | PTE_R | PTE_W | PTE_X | PTE_U),
+        ); // L0[1]
+        w(&mut phys, 0x5010, pte(2, PTE_V | PTE_R | PTE_W | PTE_U)); // L0[2] no X
+        w(&mut phys, 0x5018, pte(9, PTE_V | PTE_R | PTE_U)); // L0[3] no W
+        w(&mut phys, 0x5020, pte(10, PTE_V | PTE_X | PTE_U)); // L0[4] X-only
+        w(&mut phys, 0x5028, pte(11, PTE_V | PTE_R | PTE_W)); // L0[5] no U
+        w(&mut phys, 0x6000, pte(7, PTE_V)); // L1b[0] -> L0b
+        w(&mut phys, 0x7000, pte(2, PTE_V | PTE_R | PTE_W | PTE_U)); // L0b[0]
+        w(
+            &mut phys,
+            0x8000,
+            pte(0, PTE_V | PTE_R | PTE_W | PTE_X | PTE_U),
+        ); // L1c[0] 2 MiB leaf
+        Sv39Memory::new(phys)
+    }
+
+    fn sv39_satp() -> u64 {
+        (8u64 << 60) | 3
+    }
+
+    #[test]
+    fn sv39_bare_passthrough() {
+        // Fresh wrapper starts in Bare M-mode: identity, no walk.
+        let mut mem = sv39_setup();
+        assert_eq!(mem.write_u64(0x1000, 0xabcd), Ok(()));
+        assert_eq!(mem.read_u64(0x1000), Ok(0xabcd));
+        // Explicit Bare satp in S-mode is still identity.
+        mem.set_vm_state(0, 1, false, false);
+        assert_eq!(mem.read_u64(0x1000), Ok(0xabcd));
+        // And an unmapped VA is just an unmapped physical access.
+        assert_eq!(
+            mem.read_u64(0x4000_0000),
+            Err(Trap::new(TrapKind::LoadAccessFault, 0x4000_0000))
+        );
+    }
+
+    #[test]
+    fn sv39_three_level_walk_round_trip() {
+        let mut mem = sv39_setup();
+        mem.set_vm_state(sv39_satp(), 0, false, false); // U-mode, Sv39
+                                                        // VA 0x1000 -> PA 0x1000 (3 levels: root -> L1 -> L0).
+        assert_eq!(mem.write_u64(0x1000, 0x1122_3344_5566_7788), Ok(()));
+        assert_eq!(mem.read_u64(0x1000), Ok(0x1122_3344_5566_7788));
+        // VA 0x4000_0000 -> PA 0x2000 (a second 3-level chain).
+        assert_eq!(mem.write_u32(0x4000_0000, 0xdead_beef), Ok(()));
+        assert_eq!(mem.inner().read_u32(0x2000), Ok(0xdead_beef));
+        assert_eq!(mem.read_u32(0x4000_0000), Ok(0xdead_beef));
+        // Unmapped VA (L0[0] is 0, V=0) faults as a page fault.
+        assert_eq!(
+            mem.read_u64(0x0),
+            Err(Trap::new(TrapKind::LoadPageFault, 0x0))
+        );
+    }
+
+    #[test]
+    fn sv39_superpages_2mib_and_1gib() {
+        let mut mem = sv39_setup();
+        mem.set_vm_state(sv39_satp(), 0, false, false);
+        // 2 MiB leaf (PPN 0): VA 0x8000_1000 -> PA 0x1000.
+        assert_eq!(mem.write_u64(0x8000_1000, 0x55), Ok(()));
+        assert_eq!(mem.inner().read_u64(0x1000), Ok(0x55));
+        assert_eq!(mem.read_u64(0x8000_1000), Ok(0x55));
+        // 1 GiB leaf (PPN 0): VA 0xc000_2000 -> PA 0x2000.
+        assert_eq!(mem.write_u64(0xc000_2000, 0x66), Ok(()));
+        assert_eq!(mem.inner().read_u64(0x2000), Ok(0x66));
+        assert_eq!(mem.read_u64(0xc000_2000), Ok(0x66));
+    }
+
+    #[test]
+    fn sv39_misaligned_superpage_faults() {
+        let mut mem = sv39_setup();
+        mem.set_vm_state(sv39_satp(), 0, false, false);
+        // 2 MiB leaf with PPN low 9 bits set (PPN 1): fault.
+        mem.inner()
+            .write_u64(0x8000, pte(1, PTE_V | PTE_R | PTE_W | PTE_X | PTE_U))
+            .unwrap();
+        assert_eq!(
+            mem.read_u64(0x8000_1000),
+            Err(Trap::new(TrapKind::LoadPageFault, 0x8000_1000))
+        );
+        assert_eq!(
+            mem.write_u64(0x8000_1000, 1),
+            Err(Trap::new(TrapKind::StorePageFault, 0x8000_1000))
+        );
+        // 1 GiB leaf with PPN low 18 bits set (PPN 0x200): fault.
+        mem.inner()
+            .write_u64(0x3018, pte(0x200, PTE_V | PTE_R | PTE_W | PTE_X | PTE_U))
+            .unwrap();
+        assert_eq!(
+            mem.read_u64(0xc000_2000),
+            Err(Trap::new(TrapKind::LoadPageFault, 0xc000_2000))
+        );
+    }
+
+    #[test]
+    fn sv39_permission_faults() {
+        let mut mem = sv39_setup();
+        // U-mode.
+        mem.set_vm_state(sv39_satp(), 0, false, false);
+        // Fetch from a no-X page faults as an instruction page fault.
+        assert_eq!(
+            mem.fetch_u16(0x2000),
+            Err(Trap::new(TrapKind::InstructionPageFault, 0x2000))
+        );
+        // ...but fetch from an X page works.
+        assert_eq!(mem.fetch_u16(0x1000), Ok(0));
+        // Store to a no-W page faults.
+        assert_eq!(
+            mem.write_u64(0x3000, 1),
+            Err(Trap::new(TrapKind::StorePageFault, 0x3000))
+        );
+        // U-mode load from a no-U page faults.
+        assert_eq!(
+            mem.read_u64(0x5000),
+            Err(Trap::new(TrapKind::LoadPageFault, 0x5000))
+        );
+        // Load from an X-only page faults without MXR...
+        assert_eq!(
+            mem.read_u64(0x4000),
+            Err(Trap::new(TrapKind::LoadPageFault, 0x4000))
+        );
+        // ...and succeeds with MXR.
+        mem.set_vm_state(sv39_satp(), 0, false, true);
+        assert_eq!(mem.read_u64(0x4000), Ok(0));
+        // S-mode, no SUM: load/store from a U page fault...
+        mem.set_vm_state(sv39_satp(), 1, false, false);
+        assert_eq!(
+            mem.read_u64(0x1000),
+            Err(Trap::new(TrapKind::LoadPageFault, 0x1000))
+        );
+        assert_eq!(
+            mem.write_u64(0x1000, 1),
+            Err(Trap::new(TrapKind::StorePageFault, 0x1000))
+        );
+        // ...but with SUM they succeed...
+        mem.set_vm_state(sv39_satp(), 1, true, false);
+        assert_eq!(mem.write_u64(0x1000, 0x77), Ok(()));
+        assert_eq!(mem.read_u64(0x1000), Ok(0x77));
+        // ...while an S-mode fetch from a U page faults even with SUM.
+        assert_eq!(
+            mem.fetch_u16(0x1000),
+            Err(Trap::new(TrapKind::InstructionPageFault, 0x1000))
+        );
+    }
+
+    #[test]
+    fn sv39_ad_bits_written_back() {
+        let mut mem = sv39_setup();
+        mem.set_vm_state(sv39_satp(), 0, false, false);
+        // L0[1] (VA 0x1000) starts with A=D=0.
+        let pte_addr = 0x5008;
+        assert_eq!(mem.inner().read_u64(pte_addr), Ok(0x41f));
+        // A load sets A, not D.
+        assert_eq!(mem.read_u64(0x1000), Ok(0));
+        assert_eq!(mem.inner().read_u64(pte_addr), Ok(0x41f | 0x40));
+        // A store sets D too.
+        assert_eq!(mem.write_u64(0x1000, 1), Ok(()));
+        assert_eq!(mem.inner().read_u64(pte_addr), Ok(0x41f | 0x40 | 0x80));
+    }
+
+    #[test]
+    fn sv39_invalid_pte_forms_fault() {
+        let mut mem = sv39_setup();
+        mem.set_vm_state(sv39_satp(), 0, false, false);
+        // W=1 but R=0 is a reserved PTE: fault.
+        mem.inner()
+            .write_u64(0x5008, pte(1, PTE_V | PTE_W))
+            .unwrap();
+        assert_eq!(
+            mem.read_u64(0x1000),
+            Err(Trap::new(TrapKind::LoadPageFault, 0x1000))
+        );
+        // A non-leaf PTE at level 0 (R=W=X=0, V=1): fault.
+        mem.inner().write_u64(0x5008, pte(1, PTE_V)).unwrap();
+        assert_eq!(
+            mem.read_u64(0x1000),
+            Err(Trap::new(TrapKind::LoadPageFault, 0x1000))
+        );
+        // A PTE read that faults (root PPN outside physical memory)
+        // becomes an access fault with tval = the VA.
+        mem.set_vm_state((8u64 << 60) | 0x100, 0, false, false);
+        assert_eq!(
+            mem.read_u64(0x1000),
+            Err(Trap::new(TrapKind::LoadAccessFault, 0x1000))
+        );
+    }
+
+    #[test]
+    fn sv39_noncanonical_va_faults() {
+        let mut mem = sv39_setup();
+        mem.set_vm_state(sv39_satp(), 0, false, false);
+        // Bit 39 set but bit 38 clear: not a canonical Sv39 address.
+        assert_eq!(
+            mem.read_u64(0x0000_0080_0000_0000),
+            Err(Trap::new(TrapKind::LoadPageFault, 0x0000_0080_0000_0000))
+        );
+        // A canonical high VA (sign-extended) walks normally and
+        // faults on the unmapped root entry instead.
+        assert_eq!(
+            mem.read_u64(0xffff_ffff_8000_0000),
+            Err(Trap::new(TrapKind::LoadPageFault, 0xffff_ffff_8000_0000))
+        );
+    }
+
+    #[test]
+    fn sv39_misaligned_va_reports_va_tval() {
+        let mut mem = sv39_setup();
+        mem.set_vm_state(sv39_satp(), 0, false, false);
+        // Misaligned through a mapped VA: tval is the VA, not the PA.
+        assert_eq!(
+            mem.read_u32(0x4000_0002),
+            Err(Trap::new(TrapKind::LoadAddressMisaligned, 0x4000_0002))
+        );
+        assert_eq!(
+            mem.write_u64(0x4000_0004, 1),
+            Err(Trap::new(TrapKind::StoreAddressMisaligned, 0x4000_0004))
+        );
     }
 }

@@ -52,7 +52,14 @@ pub const CSR_CYCLE: u16 = 0xc00;
 pub const CSR_TIME: u16 = 0xc01;
 pub const CSR_INSTRET: u16 = 0xc02;
 
-/// Read-only CSRs are the ones with address bits [11:10] == 0b11
+/// OpenSBI-style delegation handoff values (proven core, README fix
+/// #15): the relocate trampoline's expected page fault must trap to S
+/// (stvec), not to M (mtvec=0). `medeleg` delegates exceptions 0, 3,
+/// 4, 8, 9, 11, 13, 15 (instr-misaligned, breakpoint, load-misaligned,
+/// ecall-U/S/M, load/store page fault); `mideleg` delegates interrupts
+/// 1, 5, 9 (SSI, STI, SEI).
+pub const MEDELEG_HANDOFF: u64 = 0xb109;
+pub const MIDELEG_HANDOFF: u64 = 0x222;
 /// (counters 0xc00..0xcff, M-mode ID registers 0xf11..0xf14, ...);
 /// the CPU faults a write attempt to any of them (see `execute_csr`).
 /// CSRRW/CSRRWI to them is an illegal instruction. CSRRS/CSRRC to
@@ -160,6 +167,17 @@ impl CsrFile {
             CSR_CYCLE | CSR_TIME | CSR_INSTRET => {}
             _ => self.regs[csr as usize] = value,
         }
+    }
+
+    /// Set medeleg/mideleg to the OpenSBI-style handoff values
+    /// ([`MEDELEG_HANDOFF`] / [`MIDELEG_HANDOFF`]). Applied by the
+    /// machine-mode firmware handoff (Round 6b's boot code) — NOT at
+    /// reset: a reset CPU leaves both at 0 (every trap to M), which
+    /// is what the user-mode emulator relies on (it has no S-mode
+    /// handler, so a delegated ECALL-U would strand it in S-mode).
+    pub fn apply_handoff_delegation(&mut self) {
+        self.regs[CSR_MEDELEG as usize] = MEDELEG_HANDOFF;
+        self.regs[CSR_MIDELEG as usize] = MIDELEG_HANDOFF;
     }
 
     /// Mark the FS field Dirty (an FP instruction touched FP state).
@@ -279,5 +297,16 @@ mod tests {
         let mut csrs = CsrFile::new();
         csrs.set_fs_dirty();
         assert_eq!(csrs.raw(CSR_MSTATUS) & MSTATUS_FS_MASK, MSTATUS_FS_DIRTY);
+    }
+
+    #[test]
+    fn handoff_delegation_sets_opensbi_values() {
+        // Reset leaves both at 0 (all traps to M).
+        let mut csrs = CsrFile::new();
+        assert_eq!(csrs.raw(CSR_MEDELEG), 0);
+        assert_eq!(csrs.raw(CSR_MIDELEG), 0);
+        csrs.apply_handoff_delegation();
+        assert_eq!(csrs.raw(CSR_MEDELEG), 0xb109);
+        assert_eq!(csrs.raw(CSR_MIDELEG), 0x222);
     }
 }
