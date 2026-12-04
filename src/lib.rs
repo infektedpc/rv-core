@@ -2,7 +2,8 @@
 //!
 //! Pure Rust, zero dependencies. Round 1 implemented RV64I and Zicsr;
 //! Round 3 adds the M and A extensions and RVC (compressed
-//! instructions): a table-driven decoder ([`decode`], plus
+//! instructions); Round 4a adds the F extension (single-precision
+//! floating point): a table-driven decoder ([`decode`], plus
 //! [`expand_compressed`] for 16-bit instructions), the CSR file
 //! ([`CsrFile`]), a flat identity-mapped memory bus ([`FlatMemory`]),
 //! and the CPU itself ([`Cpu`]).
