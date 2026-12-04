@@ -3,9 +3,9 @@
 //! The `MemoryBus` trait is the only way the CPU touches memory: every
 //! access returns `Result<_, Trap>`, so alignment and permission faults
 //! surface as traps and never panic. Sv39 translation hooks onto this
-//! trait in Round 6 (`fetch_u32` is the fetch-side hook; the walk itself
-//! lives here too) — the trait shape is already the one the full-system
-//! bus will implement.
+//! trait in Round 6 (`fetch_u32`/`fetch_u16` are the fetch-side hooks;
+//! the walk itself lives here too) — the trait shape is already the one
+//! the full-system bus will implement.
 
 /// RISC-V exception causes (the `cause` values from the privileged spec).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +82,14 @@ pub trait MemoryBus {
     /// never needs a second fetch path.
     fn fetch_u32(&mut self, addr: u64) -> Result<u32, Trap> {
         self.read_u32(addr)
+    }
+
+    /// Instruction fetch of one halfword. The CPU fetches in 16-bit
+    /// halves (RVC: a 32-bit instruction may start on any 2-byte
+    /// boundary), so this is the fetch-side hook alongside
+    /// `fetch_u32`; Round 6 overrides both.
+    fn fetch_u16(&mut self, addr: u64) -> Result<u16, Trap> {
+        self.read_u16(addr)
     }
 }
 

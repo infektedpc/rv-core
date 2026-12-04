@@ -1,19 +1,25 @@
-//! RV64I CPU: architectural state and execution.
+//! RV64IMAC CPU: architectural state and execution.
 //!
 //! Ported from the proven `rv64emu` core
-//! (`riscv-emulator-android/crates/rv64emu/src/cpu.rs`), RV64I + Zicsr
-//! only. M/A/C/F/D are deliberately NOT executed here — they decode to
+//! (`riscv-emulator-android/crates/rv64emu/src/cpu.rs`), RV64IMAC +
+//! Zicsr. F/D are deliberately NOT executed here — they decode to
 //! `Instruction::Illegal` and trap as `IllegalInstruction`; they slot
-//! into `decode.rs` / `execute` in later rounds.
+//! into `decode.rs` / `execute` in Round 4.
 //!
 //! Pure semantics: [`Cpu::step`] returns a [`StepOutcome`]; no I/O
 //! happens inside instruction handlers. Traps are *reported* to the
 //! caller, not taken — trap redirection to `mtvec` / `stvec` (and Sv39
 //! translation) lands in Round 6, so on a trap `pc` still points at
 //! the faulting instruction.
+//
+//! Compressed instructions (RVC) fetch in 16-bit halves: IALIGN=16,
+//! so any 2-byte-aligned pc is a valid fetch address and a 32-bit
+//! instruction may start on a 2-byte boundary. A compressed
+//! instruction expands to its 32-bit equivalent (`decode::
+//! expand_compressed`) and executes with a 2-byte fall-through.
 
 use crate::csr::{CsrFile, CSR_COUNTERS_END, CSR_COUNTERS_START, CSR_FCSR, CSR_MISA};
-use crate::decode::{decode, CsrOp, CsrSrc, Instruction};
+use crate::decode::{decode, expand_compressed, CsrOp, CsrSrc, Instruction};
 use crate::mmu::{MemoryBus, Trap, TrapKind};
 
 /// Privilege modes (WARL encoding: U=0, S=1, M=3).
@@ -85,9 +91,10 @@ pub struct Cpu<B: MemoryBus> {
 impl<B: MemoryBus> Cpu<B> {
     pub fn new(bus: B) -> Self {
         let mut csrs = CsrFile::new();
-        // misa: MXL=2 (64-bit) | I | S | U. M/A/F/D/C bits are set by
-        // the rounds that implement them.
-        let misa: u64 = (2u64 << 62) | (1 << 8) | (1 << 18) | (1 << 20);
+        // misa: MXL=2 (64-bit) | A | C | I | M | S | U. F/D bits are
+        // set by the round that implements them (Round 4).
+        let misa: u64 =
+            (2u64 << 62) | (1 << 0) | (1 << 2) | (1 << 8) | (1 << 12) | (1 << 18) | (1 << 20);
         csrs.raw_write(CSR_MISA, misa);
         Self {
             regs: [0; 32],
@@ -151,36 +158,73 @@ impl<B: MemoryBus> Cpu<B> {
 
     /// Execute one instruction (fetch, decode, execute). Returns
     /// [`StepOutcome::Halted`] if the CPU is already halted.
+    ///
+    /// Fetch is in 16-bit halves: a halfword with low bits `!= 0b11`
+    /// is a compressed instruction (expanded, executed with a 2-byte
+    /// fall-through); otherwise the second half is fetched and the
+    /// two halves form a 32-bit instruction. Any exception — fetch
+    /// fault, illegal instruction, ECALL/EBREAK, or an execution
+    /// trap — clears the LR/SC reservation.
     pub fn step(&mut self) -> StepOutcome {
         if self.halted {
             return StepOutcome::Halted;
         }
         self.cycles = self.cycles.wrapping_add(1);
         let pc = self.pc;
-        // No RVC yet: instructions are 4-byte aligned.
-        if !pc.is_multiple_of(4) {
+        // IALIGN=16 with RVC: any 2-byte-aligned pc is a valid fetch
+        // address; odd pcs still fault.
+        if !pc.is_multiple_of(2) {
+            self.reservation = None;
             return StepOutcome::Trapped(Trap::new(TrapKind::InstructionAddressMisaligned, pc));
         }
-        let raw = match self.bus.fetch_u32(pc) {
-            Ok(word) => word,
+        let outcome = self.step_inner(pc);
+        if !matches!(outcome, StepOutcome::Ran) {
+            self.reservation = None;
+        }
+        outcome
+    }
+
+    fn step_inner(&mut self, pc: u64) -> StepOutcome {
+        let lo = match self.bus.fetch_u16(pc) {
+            Ok(half) => half,
             Err(_) => {
                 return StepOutcome::Trapped(Trap::new(TrapKind::InstructionAccessFault, pc));
             }
         };
-        let instr = decode(raw);
-        match self.execute(instr, pc, raw) {
+        let (instr, raw, len) = if lo & 0x3 != 0x3 {
+            // Compressed instruction: expand to its 32-bit equivalent.
+            // A reserved expansion traps with the halfword as tval.
+            let Some(expanded) = expand_compressed(lo) else {
+                return StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, lo as u64));
+            };
+            let instr = decode(expanded);
+            if let Instruction::Illegal(_) = instr {
+                return StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, lo as u64));
+            }
+            (instr, expanded, 2)
+        } else {
+            let hi = match self.bus.fetch_u16(pc.wrapping_add(2)) {
+                Ok(half) => half,
+                Err(_) => {
+                    return StepOutcome::Trapped(Trap::new(TrapKind::InstructionAccessFault, pc));
+                }
+            };
+            let raw = (lo as u32) | ((hi as u32) << 16);
+            (decode(raw), raw, 4)
+        };
+        match self.execute(instr, pc, raw, len) {
             Ok(ExecResult::Next(next_pc)) => {
                 self.pc = next_pc;
                 self.instret = self.instret.wrapping_add(1);
                 StepOutcome::Ran
             }
             Ok(ExecResult::Ecall(kind)) => {
-                self.pc = pc.wrapping_add(4);
+                self.pc = pc.wrapping_add(len);
                 self.instret = self.instret.wrapping_add(1);
                 StepOutcome::Ecall(kind)
             }
             Ok(ExecResult::Ebreak) => {
-                self.pc = pc.wrapping_add(4);
+                self.pc = pc.wrapping_add(len);
                 self.instret = self.instret.wrapping_add(1);
                 StepOutcome::Ebreak
             }
@@ -207,8 +251,14 @@ impl<B: MemoryBus> Cpu<B> {
         Trap::new(TrapKind::IllegalInstruction, raw as u64)
     }
 
-    fn execute(&mut self, instr: Instruction, pc: u64, raw: u32) -> Result<ExecResult, Trap> {
-        let next = pc.wrapping_add(4);
+    fn execute(
+        &mut self,
+        instr: Instruction,
+        pc: u64,
+        raw: u32,
+        len: u64,
+    ) -> Result<ExecResult, Trap> {
+        let next = pc.wrapping_add(len);
         match instr {
             Instruction::Lui { rd, imm } => {
                 self.set_reg(rd, imm);
@@ -285,6 +335,11 @@ impl<B: MemoryBus> Cpu<B> {
                     2 => self.bus.write_u32(addr, value as u32)?,
                     3 => self.bus.write_u64(addr, value)?,
                     _ => unreachable!("decoder validates store funct3"),
+                }
+                // A store to the reserved address invalidates the
+                // LR/SC reservation (exact-address granularity).
+                if self.reservation == Some(addr) {
+                    self.reservation = None;
                 }
                 Ok(ExecResult::Next(next))
             }
@@ -385,6 +440,54 @@ impl<B: MemoryBus> Cpu<B> {
                     (0x00, 7) => a & b,
                     (0x20, 0) => a.wrapping_sub(b),
                     (0x20, 5) => ((a as i64) >> (b & 63)) as u64,
+                    // M extension. MULH is signed x signed, MULHSU is
+                    // signed rs1 x unsigned rs2, MULHU is unsigned x
+                    // unsigned — all via 128-bit products. (The proven
+                    // core zero-extended both operands for MULH and
+                    // MULHSU, i.e. MULHU semantics for both; see
+                    // ROUNDLOG.md.)
+                    (0x01, 0) => a.wrapping_mul(b), // MUL (low 64)
+                    (0x01, 1) => {
+                        (((a as i64 as i128).wrapping_mul(b as i64 as i128) >> 64) as i64) as u64
+                    } // MULH
+                    (0x01, 2) => (((a as i64 as i128).wrapping_mul(b as i128) >> 64) as i64) as u64, // MULHSU
+                    (0x01, 3) => ((a as u128).wrapping_mul(b as u128) >> 64) as u64, // MULHU
+                    (0x01, 4) => {
+                        // DIV: /0 -> -1; INT64_MIN / -1 -> INT64_MIN.
+                        if b == 0 {
+                            u64::MAX
+                        } else if a == i64::MIN as u64 && b == u64::MAX {
+                            a
+                        } else {
+                            ((a as i64).wrapping_div(b as i64)) as u64
+                        }
+                    }
+                    (0x01, 5) => {
+                        // DIVU: /0 -> all 1s.
+                        if b == 0 {
+                            u64::MAX
+                        } else {
+                            a.wrapping_div(b)
+                        }
+                    }
+                    (0x01, 6) => {
+                        // REM: %0 -> dividend; INT64_MIN % -1 -> 0.
+                        if b == 0 {
+                            a
+                        } else if a == i64::MIN as u64 && b == u64::MAX {
+                            0
+                        } else {
+                            ((a as i64).wrapping_rem(b as i64)) as u64
+                        }
+                    }
+                    (0x01, 7) => {
+                        // REMU: %0 -> dividend.
+                        if b == 0 {
+                            a
+                        } else {
+                            a.wrapping_rem(b)
+                        }
+                    }
                     _ => return Err(self.illegal(raw)),
                 };
                 self.set_reg(rd, value);
@@ -405,6 +508,48 @@ impl<B: MemoryBus> Cpu<B> {
                     (0x00, 5) => crate::decode::sext32((a as u32) >> (b & 31)),
                     (0x20, 0) => crate::decode::sext32((a as u32).wrapping_sub(b as u32)),
                     (0x20, 5) => crate::decode::sext32(((a as i32) >> (b & 31)) as u32),
+                    // M extension, W variants: 32-bit operation, result
+                    // sign-extended. Same /0 and overflow rules as the
+                    // 64-bit forms, on i32/u32 operands.
+                    (0x01, 0) => crate::decode::sext32((a as u32).wrapping_mul(b as u32)), // MULW
+                    (0x01, 4) => {
+                        // DIVW
+                        let (x, y) = (a as i32, b as i32);
+                        if y == 0 {
+                            u64::MAX
+                        } else if x == i32::MIN && y == -1 {
+                            crate::decode::sext32(x as u32)
+                        } else {
+                            crate::decode::sext32(x.wrapping_div(y) as u32)
+                        }
+                    }
+                    (0x01, 5) => {
+                        // DIVUW
+                        if b as u32 == 0 {
+                            u64::MAX
+                        } else {
+                            crate::decode::sext32((a as u32).wrapping_div(b as u32))
+                        }
+                    }
+                    (0x01, 6) => {
+                        // REMW
+                        let (x, y) = (a as i32, b as i32);
+                        if y == 0 {
+                            crate::decode::sext32(a as u32)
+                        } else if x == i32::MIN && y == -1 {
+                            0
+                        } else {
+                            crate::decode::sext32(x.wrapping_rem(y) as u32)
+                        }
+                    }
+                    (0x01, 7) => {
+                        // REMUW
+                        if b as u32 == 0 {
+                            crate::decode::sext32(a as u32)
+                        } else {
+                            crate::decode::sext32((a as u32).wrapping_rem(b as u32))
+                        }
+                    }
                     _ => return Err(self.illegal(raw)),
                 };
                 self.set_reg(rd, value);
@@ -427,7 +572,128 @@ impl<B: MemoryBus> Cpu<B> {
                 self.execute_csr(op, csr, rd, src)?;
                 Ok(ExecResult::Next(next))
             }
+            Instruction::Amo {
+                funct3,
+                funct5,
+                aq: _,
+                rl: _,
+                rd,
+                rs1,
+                rs2,
+            } => {
+                // aq/rl are accepted by the decoder and ignored here:
+                // ordering is a no-op on this single-hart in-order
+                // emulator.
+                self.execute_amo(funct3, funct5, rd, rs1, rs2, raw)?;
+                Ok(ExecResult::Next(next))
+            }
             Instruction::Illegal(raw) => Err(self.illegal(raw)),
+        }
+    }
+
+    /// Execute one AMO / LR / SC instruction (opcode 0x2f).
+    ///
+    /// All accesses go through the [`MemoryBus`], so permission and
+    /// alignment faults surface as traps. Misaligned AMO/LR/SC
+    /// addresses fault as Store/AMO address misaligned (cause 6),
+    /// per the spec. LR sets [`Cpu::reservation`]; SC succeeds only
+    /// while the reservation still names this address, and always
+    /// clears it (success or failure).
+    fn execute_amo(
+        &mut self,
+        funct3: u32,
+        funct5: u32,
+        rd: usize,
+        rs1: usize,
+        rs2: usize,
+        raw: u32,
+    ) -> Result<(), Trap> {
+        let addr = self.reg(rs1);
+        let is_w = match funct3 {
+            2 => true,
+            3 => false,
+            _ => return Err(self.illegal(raw)),
+        };
+        let size: u64 = if is_w { 4 } else { 8 };
+        if !addr.is_multiple_of(size) {
+            return Err(Trap::new(TrapKind::StoreAddressMisaligned, addr));
+        }
+        let b = self.reg(rs2);
+        match funct5 {
+            2 => {
+                // LR: load and set the reservation.
+                let value = if is_w {
+                    crate::decode::sext32(self.bus.read_u32(addr)?)
+                } else {
+                    self.bus.read_u64(addr)?
+                };
+                self.reservation = Some(addr);
+                self.set_reg(rd, value);
+                Ok(())
+            }
+            3 => {
+                // SC: store only if the reservation is still valid.
+                let ok = self.reservation == Some(addr);
+                self.reservation = None;
+                if ok {
+                    if is_w {
+                        self.bus.write_u32(addr, b as u32)?;
+                    } else {
+                        self.bus.write_u64(addr, b)?;
+                    }
+                    self.set_reg(rd, 0);
+                } else {
+                    self.set_reg(rd, 1);
+                }
+                Ok(())
+            }
+            _ => {
+                // AMO: read old, compute the new value, store it,
+                // return the old value (sign-extended for W).
+                let (old, new_val) = if is_w {
+                    let old32 = self.bus.read_u32(addr)?;
+                    let b32 = b as u32;
+                    let n32 = match funct5 {
+                        0 => old32.wrapping_add(b32),                // AMOADD
+                        1 => b32,                                    // AMOSWAP
+                        4 => old32 ^ b32,                            // AMOXOR
+                        8 => old32 | b32,                            // AMOOR
+                        12 => old32 & b32,                           // AMOAND
+                        16 => (old32 as i32).min(b32 as i32) as u32, // AMOMIN
+                        20 => (old32 as i32).max(b32 as i32) as u32, // AMOMAX
+                        24 => old32.min(b32),                        // AMOMINU
+                        28 => old32.max(b32),                        // AMOMAXU
+                        _ => return Err(self.illegal(raw)),
+                    };
+                    (crate::decode::sext32(old32), n32 as u64)
+                } else {
+                    let old = self.bus.read_u64(addr)?;
+                    let n = match funct5 {
+                        0 => old.wrapping_add(b),                // AMOADD
+                        1 => b,                                  // AMOSWAP
+                        4 => old ^ b,                            // AMOXOR
+                        8 => old | b,                            // AMOOR
+                        12 => old & b,                           // AMOAND
+                        16 => (old as i64).min(b as i64) as u64, // AMOMIN
+                        20 => (old as i64).max(b as i64) as u64, // AMOMAX
+                        24 => old.min(b),                        // AMOMINU
+                        28 => old.max(b),                        // AMOMAXU
+                        _ => return Err(self.illegal(raw)),
+                    };
+                    (old, n)
+                };
+                if is_w {
+                    self.bus.write_u32(addr, new_val as u32)?;
+                } else {
+                    self.bus.write_u64(addr, new_val)?;
+                }
+                // A store to the reserved address invalidates it.
+                if self.reservation == Some(addr) {
+                    self.reservation = None;
+                }
+                self.set_reg(rd, old);
+                Ok(())
+            }
         }
     }
 
@@ -471,7 +737,9 @@ impl<B: MemoryBus> Cpu<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::csr::{CSR_FCSR, CSR_MSTATUS, CSR_MTVEC, CSR_SATP, CSR_SSTATUS, MSTATUS_FS_MASK};
+    use crate::csr::{
+        CSR_FCSR, CSR_MISA, CSR_MSTATUS, CSR_MTVEC, CSR_SATP, CSR_SSTATUS, MSTATUS_FS_MASK,
+    };
     use crate::mmu::{FlatMemory, Perms};
 
     fn enc_i(imm: i32, rs1: u32, funct3: u32, rd: u32, opcode: u32) -> u32 {
@@ -524,6 +792,196 @@ mod tests {
         let mut cpu = Cpu::new(mem);
         cpu.pc = 0x1000;
         cpu
+    }
+
+    /// A CPU with raw `bytes` loaded at 0x1000, pc = 0x1000.
+    /// For mixed 16/32-bit (compressed) programs.
+    fn cpu_with_bytes(bytes: &[u8]) -> Cpu<FlatMemory> {
+        let mut mem = FlatMemory::new(0x1000, 0x10000);
+        assert!(mem.write_bytes(0x1000, bytes));
+        let mut cpu = Cpu::new(mem);
+        cpu.pc = 0x1000;
+        cpu
+    }
+
+    /// Pack halfwords (16-bit instructions) into little-endian bytes.
+    fn halves_to_bytes(halves: &[u16]) -> Vec<u8> {
+        let mut v = Vec::new();
+        for h in halves {
+            v.extend_from_slice(&h.to_le_bytes());
+        }
+        v
+    }
+
+    /// Pack 32-bit words into little-endian bytes.
+    fn words_to_bytes(words: &[u32]) -> Vec<u8> {
+        let mut v = Vec::new();
+        for w in words {
+            v.extend_from_slice(&w.to_le_bytes());
+        }
+        v
+    }
+
+    fn enc_amo(funct5: u32, aqrl: u32, rs2: u32, rs1: u32, funct3: u32, rd: u32) -> u32 {
+        (((funct5 << 2) | aqrl) << 25)
+            | (rs2 << 20)
+            | (rs1 << 15)
+            | (funct3 << 12)
+            | (rd << 7)
+            | 0x2f
+    }
+
+    // --- Compressed (RVC) encoders, used by the Round 3 tests. Each
+    // takes the semantic values (register numbers, immediates) and
+    // builds the halfword per the spec layouts. ---
+
+    /// CI format (quadrant 1 for c.addi/c.addiw/c.li/c.lui, quadrant 2
+    /// for c.slli/c.lwsp/c.ldsp use their own helpers below).
+    /// `imm6` is the raw 6-bit field (sign bit at bit 5).
+    fn c_ci(funct3: u16, rd: u16, imm6: u16, op: u16) -> u16 {
+        ((funct3 & 7) << 13)
+            | (((imm6 >> 5) & 1) << 12)
+            | ((rd & 0x1f) << 7)
+            | ((imm6 & 0x1f) << 2)
+            | (op & 3)
+    }
+
+    /// CL format, LD/SD-style offsets (uimm[5:3]@[12:10], uimm[7:6]@[6:5]).
+    fn c_cl(funct3: u16, rd_p: u16, rs1_p: u16, uimm: u16) -> u16 {
+        ((funct3 & 7) << 13)
+            | (((uimm >> 3) & 7) << 10)
+            | ((rs1_p & 7) << 7)
+            | (((uimm >> 6) & 3) << 5)
+            | ((rd_p & 7) << 2)
+    }
+
+    /// CL format, LW/SW-style offsets (uimm[5:3]@[12:10], uimm[2]@[6],
+    /// uimm[6]@[5]).
+    fn c_clw(funct3: u16, rd_p: u16, rs1_p: u16, uimm: u16) -> u16 {
+        ((funct3 & 7) << 13)
+            | (((uimm >> 3) & 7) << 10)
+            | ((rs1_p & 7) << 7)
+            | (((uimm >> 2) & 1) << 6)
+            | (((uimm >> 6) & 1) << 5)
+            | ((rd_p & 7) << 2)
+    }
+
+    /// CIW format: c.addi4spn.
+    fn c_addi4spn(rd_p: u16, nzuimm: u16) -> u16 {
+        (((nzuimm >> 4) & 3) << 11)
+            | (((nzuimm >> 6) & 0xf) << 7)
+            | (((nzuimm >> 2) & 1) << 6)
+            | (((nzuimm >> 3) & 1) << 5)
+            | ((rd_p & 7) << 2)
+    }
+
+    /// c.addi16sp (quadrant 1, funct3 3, rd=x2).
+    fn c_addi16sp(imm: i16) -> u16 {
+        let imm = imm as u16;
+        (3 << 13)
+            | (((imm >> 9) & 1) << 12)
+            | (2 << 7)
+            | (((imm >> 4) & 1) << 6)
+            | (((imm >> 6) & 1) << 5)
+            | (((imm >> 7) & 3) << 3)
+            | (((imm >> 5) & 1) << 2)
+            | 1
+    }
+
+    /// CB shift format: c.srli (funct2 0), c.srai (funct2 1).
+    fn c_cb_shift(funct2: u16, rd_p: u16, shamt: u16) -> u16 {
+        (4 << 13)
+            | (((shamt >> 5) & 1) << 12)
+            | ((funct2 & 3) << 10)
+            | ((rd_p & 7) << 7)
+            | ((shamt & 0x1f) << 2)
+            | 1
+    }
+
+    /// c.andi (CB format, funct2 2).
+    fn c_andi(rd_p: u16, imm6: u16) -> u16 {
+        (4 << 13)
+            | (((imm6 >> 5) & 1) << 12)
+            | (2 << 10)
+            | ((rd_p & 7) << 7)
+            | ((imm6 & 0x1f) << 2)
+            | 1
+    }
+
+    /// CA format: c.sub/c.xor/c.or/c.and (bit12 0) and c.subw/c.addw
+    /// (bit12 1). `sub` is bits[6:5]: 0=sub, 1=xor/addw, 2=or, 3=and;
+    /// funct2=3 (bits[11:10]) marks the CA arithmetic group.
+    fn c_ca(sub: u16, bit12: u16, rd_p: u16, rs2_p: u16) -> u16 {
+        (4 << 13)
+            | ((bit12 & 1) << 12)
+            | (3 << 10)
+            | ((rd_p & 7) << 7)
+            | ((sub & 3) << 5)
+            | ((rs2_p & 7) << 2)
+            | 1
+    }
+
+    /// CJ format: c.j (funct3 5).
+    fn c_cj(funct3: u16, imm: i16) -> u16 {
+        let imm = imm as u16;
+        ((funct3 & 7) << 13)
+            | (((imm >> 11) & 1) << 12)
+            | (((imm >> 4) & 1) << 11)
+            | (((imm >> 8) & 3) << 9)
+            | (((imm >> 10) & 1) << 8)
+            | (((imm >> 6) & 1) << 7)
+            | (((imm >> 7) & 1) << 6)
+            | (((imm >> 1) & 7) << 3)
+            | (((imm >> 5) & 1) << 2)
+            | 1
+    }
+
+    /// CB branch format: c.beqz (funct3 6), c.bnez (funct3 7).
+    fn c_cb_branch(funct3: u16, rs1_p: u16, imm: i16) -> u16 {
+        let imm = imm as u16;
+        ((funct3 & 7) << 13)
+            | (((imm >> 8) & 1) << 12)
+            | (((imm >> 3) & 3) << 10)
+            | ((rs1_p & 7) << 7)
+            | (((imm >> 6) & 3) << 5)
+            | (((imm >> 1) & 3) << 3)
+            | (((imm >> 5) & 1) << 2)
+            | 1
+    }
+
+    /// CR format (quadrant 2, funct3 4): c.jr/c.mv/c.ebreak/c.jalr/c.add.
+    fn c_cr(rd: u16, rs2: u16, bit12: u16) -> u16 {
+        (4 << 13) | ((bit12 & 1) << 12) | ((rd & 0x1f) << 7) | ((rs2 & 0x1f) << 2) | 2
+    }
+
+    /// c.lwsp (CI format, quadrant 2).
+    fn c_lwsp(rd: u16, uimm: u16) -> u16 {
+        (2 << 13)
+            | (((uimm >> 5) & 1) << 12)
+            | ((rd & 0x1f) << 7)
+            | (((uimm >> 2) & 7) << 4)
+            | (((uimm >> 6) & 3) << 2)
+            | 2
+    }
+
+    /// c.ldsp (CI format, quadrant 2).
+    fn c_ldsp(rd: u16, uimm: u16) -> u16 {
+        (3 << 13)
+            | (((uimm >> 5) & 1) << 12)
+            | ((rd & 0x1f) << 7)
+            | (((uimm >> 3) & 3) << 5)
+            | (((uimm >> 6) & 7) << 2)
+            | 2
+    }
+
+    /// c.swsp (CSS format).
+    fn c_swsp(rs2: u16, uimm: u16) -> u16 {
+        (6 << 13) | (((uimm >> 2) & 0xf) << 9) | (((uimm >> 6) & 3) << 7) | ((rs2 & 0x1f) << 2) | 2
+    }
+
+    /// c.sdsp (CSS format).
+    fn c_sdsp(rs2: u16, uimm: u16) -> u16 {
+        (7 << 13) | (((uimm >> 3) & 7) << 10) | (((uimm >> 6) & 7) << 7) | ((rs2 & 0x1f) << 2) | 2
     }
 
     #[test]
@@ -748,20 +1206,20 @@ mod tests {
 
     #[test]
     fn illegal_instruction_traps() {
-        // mul x1, x2, x3 (M extension, Round 3)
-        let mul = enc_r(0x01, 3, 2, 0, 1, 0x33);
-        let mut cpu = cpu_with(&[mul]);
+        // flw x1, 0(x2) (F extension, Round 4)
+        let flw = enc_i(0, 2, 2, 1, 0x07);
+        let mut cpu = cpu_with(&[flw]);
         assert_eq!(
             cpu.step(),
-            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, mul as u64))
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, flw as u64))
         );
         // pc stays at the faulting instruction
         assert_eq!(cpu.pc, 0x1000);
         // run() stops on the trap
-        let mut cpu = cpu_with(&[mul]);
+        let mut cpu = cpu_with(&[flw]);
         assert_eq!(
             cpu.run(10),
-            RunOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, mul as u64))
+            RunOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, flw as u64))
         );
     }
 
@@ -806,12 +1264,19 @@ mod tests {
 
     #[test]
     fn misaligned_pc_traps() {
+        // An odd pc still faults (IALIGN=16: 2-byte alignment only).
         let mut cpu = cpu_with(&[enc_i(0, 0, 0, 1, 0x13)]);
-        cpu.pc = 0x1002;
+        cpu.pc = 0x1001;
         assert_eq!(
             cpu.step(),
-            StepOutcome::Trapped(Trap::new(TrapKind::InstructionAddressMisaligned, 0x1002))
+            StepOutcome::Trapped(Trap::new(TrapKind::InstructionAddressMisaligned, 0x1001))
         );
+        // ...but a 2-byte-aligned pc is a valid fetch address now: the
+        // upper half of this word is c.nop (0x0001).
+        let mut cpu = cpu_with(&[0x0001_0095]);
+        cpu.pc = 0x1002;
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.pc, 0x1004);
     }
 
     #[test]
@@ -945,5 +1410,590 @@ mod tests {
         assert_eq!(cpu.reg(2), 5);
         // 2 setup + 5 iterations x 4 instructions + ebreak.
         assert_eq!(cpu.instret, 2 + 5 * 4 + 1);
+    }
+
+    // ------------------------------------------------------------------
+    // Round 3: M extension
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn mul_and_mulh_variants() {
+        // x1 = INT64_MIN (lui 0x80000, then slli 32), x2 = -1.
+        // MUL low = INT64_MIN * -1 = 2^63 -> 0x8000...0.
+        // MULH (signed x signed): product 2^63, high = 0.
+        // MULHSU (signed x unsigned): INT64_MIN * (2^64-1) = -2^127+2^63,
+        //   high = -2^63 = 0x8000...0 — this is what distinguishes it
+        //   from MULH (0) and from the proven core's zero-extended
+        //   MULH (which would give MULHU's 0x7fff...f).
+        // MULHU (unsigned x unsigned): 2^63 * (2^64-1), high = 2^63-1.
+        let code = [
+            enc_u(0x80000, 1, 0x37),       // lui x1, 0x80000
+            enc_i(32, 1, 1, 1, 0x13),      // slli x1, x1, 32 -> INT64_MIN
+            enc_i(-1, 0, 0, 2, 0x13),      // addi x2, x0, -1
+            enc_r(0x01, 2, 1, 0, 3, 0x33), // mul x3, x1, x2
+            enc_r(0x01, 2, 1, 1, 4, 0x33), // mulh x4, x1, x2
+            enc_r(0x01, 2, 1, 2, 5, 0x33), // mulhsu x5, x1, x2
+            enc_r(0x01, 2, 1, 3, 6, 0x33), // mulhu x6, x1, x2
+        ];
+        let mut cpu = cpu_with(&code);
+        assert_eq!(cpu.run(7), RunOutcome::Completed);
+        assert_eq!(cpu.reg(3), 0x8000_0000_0000_0000);
+        assert_eq!(cpu.reg(4), 0);
+        assert_eq!(cpu.reg(5), 0x8000_0000_0000_0000);
+        assert_eq!(cpu.reg(6), 0x7fff_ffff_ffff_ffff);
+        // A small positive product: 6 * 7 = 42, high 0 in all forms.
+        let code = [
+            enc_i(6, 0, 0, 1, 0x13),
+            enc_i(7, 0, 0, 2, 0x13),
+            enc_r(0x01, 2, 1, 0, 3, 0x33),
+            enc_r(0x01, 2, 1, 1, 4, 0x33),
+            enc_r(0x01, 2, 1, 3, 5, 0x33),
+        ];
+        let mut cpu = cpu_with(&code);
+        assert_eq!(cpu.run(5), RunOutcome::Completed);
+        assert_eq!(cpu.reg(3), 42);
+        assert_eq!(cpu.reg(4), 0);
+        assert_eq!(cpu.reg(5), 0);
+    }
+
+    #[test]
+    fn div_and_rem_edge_cases() {
+        // x1 = -7, x2 = 2, x3 = 0, x4 = INT64_MIN, x5 = -1.
+        let code = [
+            enc_i(-7, 0, 0, 1, 0x13),
+            enc_i(2, 0, 0, 2, 0x13),
+            enc_u(0x80000, 4, 0x37),  // lui x4, 0x80000
+            enc_i(32, 4, 1, 4, 0x13), // slli x4, x4, 32 -> INT64_MIN
+            enc_i(-1, 0, 0, 5, 0x13),
+            enc_r(0x01, 2, 1, 4, 6, 0x33),  // div x6, x1, x2 -> -3
+            enc_r(0x01, 2, 1, 6, 7, 0x33),  // rem x7, x1, x2 -> -1
+            enc_r(0x01, 3, 1, 4, 8, 0x33),  // div x8, x1, x0 -> -1
+            enc_r(0x01, 3, 1, 6, 9, 0x33),  // rem x9, x1, x0 -> -7
+            enc_r(0x01, 2, 1, 5, 10, 0x33), // divu x10, x1, x2 -> (2^64-7)/2
+            enc_r(0x01, 2, 1, 7, 11, 0x33), // remu x11, x1, x2 -> 1
+            enc_r(0x01, 5, 4, 4, 12, 0x33), // div x12, x4, x5 -> INT64_MIN
+            enc_r(0x01, 5, 4, 6, 13, 0x33), // rem x13, x4, x5 -> 0
+            enc_r(0x01, 3, 1, 5, 14, 0x33), // divu x14, x1, x0 -> MAX
+            enc_r(0x01, 3, 1, 7, 15, 0x33), // remu x15, x1, x0 -> -7
+        ];
+        let mut cpu = cpu_with(&code);
+        assert_eq!(cpu.run(15), RunOutcome::Completed);
+        assert_eq!(cpu.reg(6), (-3i64) as u64);
+        assert_eq!(cpu.reg(7), (-1i64) as u64);
+        assert_eq!(cpu.reg(8), u64::MAX);
+        assert_eq!(cpu.reg(9), (-7i64) as u64);
+        assert_eq!(cpu.reg(10), (u64::MAX - 6) / 2);
+        assert_eq!(cpu.reg(11), 1);
+        assert_eq!(cpu.reg(12), i64::MIN as u64);
+        assert_eq!(cpu.reg(13), 0);
+        assert_eq!(cpu.reg(14), u64::MAX);
+        assert_eq!(cpu.reg(15), (-7i64) as u64);
+    }
+
+    #[test]
+    fn mulw_divw_remw() {
+        // x1 = -1 (low32 0xffffffff), x2 = 2, x3 = INT32_MIN.
+        let code = [
+            enc_i(-1, 0, 0, 1, 0x13),
+            enc_i(2, 0, 0, 2, 0x13),
+            enc_u(0x80000, 3, 0x37), // lui x3, 0x80000 -> sext(0x80000000)
+            enc_r(0x01, 2, 1, 0, 6, 0x3b), // mulw x6, x1, x2 -> sext(0xfffffffe)
+            enc_r(0x01, 2, 1, 4, 7, 0x3b), // divw x7, x1, x2 -> 0
+            enc_r(0x01, 2, 1, 6, 8, 0x3b), // remw x8, x1, x2 -> -1
+            enc_r(0x01, 0, 1, 4, 9, 0x3b), // divw x9, x1, x0 -> -1
+            enc_r(0x01, 0, 1, 6, 10, 0x3b), // remw x10, x1, x0 -> -1
+            enc_r(0x01, 1, 3, 4, 11, 0x3b), // divw x11, x3, x1 -> INT32_MIN
+            enc_r(0x01, 1, 3, 6, 12, 0x3b), // remw x12, x3, x1 -> 0
+            enc_r(0x01, 2, 1, 5, 13, 0x3b), // divuw x13, x1, x2 -> 0x7fffffff
+            enc_r(0x01, 2, 1, 7, 14, 0x3b), // remuw x14, x1, x2 -> 1
+        ];
+        let mut cpu = cpu_with(&code);
+        assert_eq!(cpu.run(12), RunOutcome::Completed);
+        assert_eq!(cpu.reg(6), 0xffff_ffff_ffff_fffe);
+        assert_eq!(cpu.reg(7), 0);
+        assert_eq!(cpu.reg(8), u64::MAX);
+        assert_eq!(cpu.reg(9), u64::MAX);
+        assert_eq!(cpu.reg(10), u64::MAX);
+        assert_eq!(cpu.reg(11), 0xffff_ffff_8000_0000);
+        assert_eq!(cpu.reg(12), 0);
+        assert_eq!(cpu.reg(13), 0x7fff_ffff);
+        assert_eq!(cpu.reg(14), 1);
+    }
+
+    // ------------------------------------------------------------------
+    // Round 3: A extension
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn amo_ops_d() {
+        // x10 = 0x2000, mem[0x2000] starts at 10.
+        let code = [
+            enc_u(0x2, 10, 0x37),          // lui x10, 0x2
+            enc_i(5, 0, 0, 2, 0x13),       // addi x2, x0, 5
+            enc_amo(0, 0, 2, 10, 3, 1),    // amoadd.d x1, x2, (x10)
+            enc_i(7, 0, 0, 3, 0x13),       // addi x3, x0, 7
+            enc_amo(1, 0, 3, 10, 3, 4),    // amoswap.d x4, x3, (x10)
+            enc_i(0b1010, 0, 0, 5, 0x13),  // addi x5, x0, 0b1010
+            enc_amo(4, 0, 5, 10, 3, 6),    // amoxor.d x6, x5, (x10)
+            enc_i(0b1100, 0, 0, 7, 0x13),  // addi x7, x0, 0b1100
+            enc_amo(8, 0, 7, 10, 3, 8),    // amoor.d x8, x7, (x10)
+            enc_i(0b0110, 0, 0, 9, 0x13),  // addi x9, x0, 0b0110
+            enc_amo(12, 0, 9, 10, 3, 11),  // amoand.d x11, x9, (x10)
+            enc_i(-3, 0, 0, 12, 0x13),     // addi x12, x0, -3
+            enc_amo(16, 0, 12, 10, 3, 13), // amomin.d x13, x12, (x10)
+            enc_i(100, 0, 0, 14, 0x13),    // addi x14, x0, 100
+            enc_amo(20, 0, 14, 10, 3, 15), // amomax.d x15, x14, (x10)
+            enc_i(-1, 0, 0, 16, 0x13),     // addi x16, x0, -1
+            enc_amo(24, 0, 16, 10, 3, 17), // amominu.d x17, x16, (x10)
+            enc_i(200, 0, 0, 18, 0x13),    // addi x18, x0, 200
+            enc_amo(28, 0, 18, 10, 3, 19), // amomaxu.d x19, x18, (x10)
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.bus.write_bytes(0x2000, &10u64.to_le_bytes());
+        assert_eq!(cpu.run(19), RunOutcome::Completed);
+        // amoadd: rd=10, mem 10+5=15
+        assert_eq!(cpu.reg(1), 10);
+        // amoswap: rd=15, mem=7
+        assert_eq!(cpu.reg(4), 15);
+        // amoxor: rd=7, mem=7^10=13
+        assert_eq!(cpu.reg(6), 7);
+        // amoor: rd=13, mem=13|12=13
+        assert_eq!(cpu.reg(8), 13);
+        // amoand: rd=13, mem=13&6=4
+        assert_eq!(cpu.reg(11), 13);
+        // amomin (signed): rd=4, mem=min(4,-3)=-3
+        assert_eq!(cpu.reg(13), 4);
+        // amomax (signed): rd=-3, mem=max(-3,100)=100
+        assert_eq!(cpu.reg(15), (-3i64) as u64);
+        // amominu (unsigned): rd=100, mem=min(100, 2^64-1)=100
+        assert_eq!(cpu.reg(17), 100);
+        // amomaxu (unsigned): rd=100, mem=max(100,200)=200
+        assert_eq!(cpu.reg(19), 100);
+        assert_eq!(cpu.bus.read_u64(0x2000), Ok(200));
+    }
+
+    #[test]
+    fn amo_ops_w_sign_extend() {
+        // W forms operate on 32 bits and sign-extend the old value
+        // into rd. mem[0x2000] = 0x8000_0000 (INT32_MIN).
+        let code = [
+            enc_u(0x2, 10, 0x37),        // lui x10, 0x2
+            enc_i(-1, 0, 0, 2, 0x13),    // addi x2, x0, -1
+            enc_amo(0, 0, 2, 10, 2, 1),  // amoadd.w x1, x2, (x10)
+            enc_amo(1, 0, 2, 10, 2, 3),  // amoswap.w x3, x2, (x10)
+            enc_amo(16, 0, 2, 10, 2, 4), // amomin.w x4, x2, (x10)
+            enc_amo(20, 0, 2, 10, 2, 5), // amomax.w x5, x2, (x10)
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.bus.write_bytes(0x2000, &0x8000_0000u32.to_le_bytes());
+        assert_eq!(cpu.run(6), RunOutcome::Completed);
+        // amoadd.w: rd=sext(0x80000000), mem=0x7fffffff
+        assert_eq!(cpu.reg(1), 0xffff_ffff_8000_0000);
+        // amoswap.w: rd=sext(0x7fffffff), mem=0xffffffff
+        assert_eq!(cpu.reg(3), 0x7fff_ffff);
+        // amomin.w (signed): min(-1, -1) = -1; rd=sext(0xffffffff)
+        assert_eq!(cpu.reg(4), 0xffff_ffff_ffff_ffff);
+        // amomax.w (signed): max(-1, -1) = -1; rd=sext(0xffffffff)
+        assert_eq!(cpu.reg(5), 0xffff_ffff_ffff_ffff);
+        assert_eq!(cpu.bus.read_u32(0x2000), Ok(0xffff_ffff));
+    }
+
+    #[test]
+    fn amo_aq_rl_bits_accepted() {
+        // amoadd.d with aq=1, rl=1 (aqrl=0b11) behaves like plain amoadd.
+        let code = [
+            enc_u(0x2, 10, 0x37),
+            enc_i(5, 0, 0, 2, 0x13),
+            enc_amo(0, 0b11, 2, 10, 3, 1),
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.bus.write_bytes(0x2000, &10u64.to_le_bytes());
+        assert_eq!(cpu.run(3), RunOutcome::Completed);
+        assert_eq!(cpu.reg(1), 10);
+        assert_eq!(cpu.bus.read_u64(0x2000), Ok(15));
+    }
+
+    #[test]
+    fn lr_sc_success_and_failure() {
+        // lr.d / sc.d success, then sc.d to another address fails,
+        // then lr.d + intervening store clears the reservation.
+        let code = [
+            enc_u(0x2, 10, 0x37),          // lui x10, 0x2 -> 0x2000
+            enc_i(8, 0, 0, 11, 0x13),      // addi x11, x0, 8
+            enc_r(0, 11, 10, 0, 10, 0x33), // add x10, x10, x11 -> 0x2008
+            enc_amo(2, 0, 0, 10, 3, 1),    // lr.d x1, (x10)
+            enc_i(42, 0, 0, 2, 0x13),      // addi x2, x0, 42
+            enc_amo(3, 0, 2, 10, 3, 3),    // sc.d x3, x2, (x10) -> 0
+            enc_amo(2, 0, 0, 10, 3, 4),    // lr.d x4, (x10) again
+            enc_u(0x2, 12, 0x37),          // lui x12, 0x2 -> 0x2000
+            enc_amo(3, 0, 2, 12, 3, 5),    // sc.d x5, x2, (x12) -> 1 (wrong addr)
+            enc_amo(2, 0, 0, 10, 3, 6),    // lr.d x6, (x10)
+            enc_s(0, 0, 10, 3),            // sd x0, 0(x10): intervening store
+            enc_amo(3, 0, 2, 10, 3, 7),    // sc.d x7, x2, (x10) -> 1
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.bus.write_bytes(0x2008, &99u64.to_le_bytes());
+        assert_eq!(cpu.run(12), RunOutcome::Completed);
+        assert_eq!(cpu.reg(1), 99); // lr.d read 99
+        assert_eq!(cpu.reg(3), 0); // sc.d succeeded
+        assert_eq!(cpu.bus.read_u64(0x2008), Ok(0)); // sd x0 overwrote the 42
+        assert_eq!(cpu.reg(4), 42); // lr.d read the stored 42
+        assert_eq!(cpu.reg(5), 1); // sc.d to 0x2000 failed
+        assert_eq!(cpu.reg(6), 42);
+        assert_eq!(cpu.reg(7), 1); // sc.d after intervening store failed
+    }
+
+    #[test]
+    fn lr_sc_w_variants() {
+        let code = [
+            enc_u(0x2, 10, 0x37),       // lui x10, 0x2 -> 0x2000
+            enc_amo(2, 0, 0, 10, 2, 1), // lr.w x1, (x10)
+            enc_i(-5, 0, 0, 2, 0x13),   // addi x2, x0, -5
+            enc_amo(3, 0, 2, 10, 2, 3), // sc.w x3, x2, (x10) -> 0
+            enc_amo(3, 0, 2, 10, 2, 5), // sc.w x5, x2, (x10) -> 1 (no lr)
+            enc_amo(2, 0, 0, 10, 2, 4), // lr.w x4, (x10)
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.bus.write_bytes(0x2000, &0x8000_0000u32.to_le_bytes());
+        assert_eq!(cpu.run(6), RunOutcome::Completed);
+        assert_eq!(cpu.reg(1), 0xffff_ffff_8000_0000); // lr.w sign-extends
+        assert_eq!(cpu.reg(3), 0);
+        assert_eq!(cpu.bus.read_u32(0x2000), Ok(0xffff_fffb)); // -5 stored
+        assert_eq!(cpu.reg(5), 1); // second sc.w without lr fails
+        assert_eq!(cpu.reg(4), 0xffff_ffff_ffff_fffb); // lr.w read -5
+    }
+
+    #[test]
+    fn amo_misaligned_traps() {
+        // amoadd.d at 0x2002 and amoadd.w at 0x2002 both fault as
+        // Store/AMO address misaligned (cause 6).
+        let code = [
+            enc_u(0x2, 10, 0x37),       // lui x10, 0x2
+            enc_i(2, 10, 0, 10, 0x13),  // addi x10, x10, 2 -> 0x2002
+            enc_amo(0, 0, 0, 10, 3, 1), // amoadd.d x1, x0, (x10)
+        ];
+        let mut cpu = cpu_with(&code);
+        assert_eq!(
+            cpu.run(3),
+            RunOutcome::Trapped(Trap::new(TrapKind::StoreAddressMisaligned, 0x2002))
+        );
+        let code = [
+            enc_u(0x2, 10, 0x37),
+            enc_i(2, 10, 0, 10, 0x13),
+            enc_amo(2, 0, 0, 10, 3, 1), // lr.d x1, (x10) at 0x2002
+        ];
+        let mut cpu = cpu_with(&code);
+        assert_eq!(
+            cpu.run(3),
+            RunOutcome::Trapped(Trap::new(TrapKind::StoreAddressMisaligned, 0x2002))
+        );
+    }
+
+    #[test]
+    fn amo_to_unmapped_traps_and_reservation_cleared() {
+        // lr.d from unmapped memory traps; the failed lr leaves no
+        // reservation, so the following sc.d fails (returns 1).
+        let code = [
+            enc_amo(2, 0, 0, 0, 3, 1), // lr.d x1, (x0) — unmapped
+            enc_amo(3, 0, 0, 0, 3, 2), // sc.d x2, x0, (x0)
+        ];
+        let mut cpu = cpu_with(&code);
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::LoadAccessFault, 0))
+        );
+        assert_eq!(cpu.reservation, None);
+    }
+
+    // ------------------------------------------------------------------
+    // Round 3: C extension
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn compressed_addi_nop_and_pc_plus_two() {
+        // c.addi x1, 5; c.nop; c.addi x1, 3 — pc advances by 2 each.
+        let bytes = halves_to_bytes(&[c_ci(0, 1, 5, 1), 0x0001, c_ci(0, 1, 3, 1)]);
+        let mut cpu = cpu_with_bytes(&bytes);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.pc, 0x1002);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.pc, 0x1004);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.pc, 0x1006);
+        assert_eq!(cpu.reg(1), 8);
+        assert_eq!(cpu.instret, 3);
+    }
+
+    #[test]
+    fn compressed_addi4spn_writes_the_right_register() {
+        // lui x2, 0x2 (sp = 0x2000); c.addi4spn x8, 0x40.
+        // The proven core's bug #16 wrote x9 instead of x8.
+        let mut bytes = words_to_bytes(&[enc_u(0x2, 2, 0x37)]);
+        bytes.extend_from_slice(&c_addi4spn(0, 0x40).to_le_bytes());
+        let mut cpu = cpu_with_bytes(&bytes);
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        assert_eq!(cpu.reg(8), 0x2040);
+        assert_eq!(cpu.reg(9), 0);
+        assert_eq!(cpu.pc, 0x1006);
+    }
+
+    #[test]
+    fn compressed_loads_and_stores() {
+        // lui x8, 0x2 (base 0x2000); addi x9, x0, 42; then c.sd/c.ld,
+        // c.sw/c.lw, c.sdsp/c.ldsp, c.swsp/c.lwsp round-trips.
+        let mut bytes = words_to_bytes(&[
+            enc_u(0x2, 8, 0x37),      // lui x8, 0x2
+            enc_i(42, 0, 0, 9, 0x13), // addi x9, x0, 42
+        ]);
+        bytes.extend_from_slice(&halves_to_bytes(&[
+            c_cl(7, 1, 0, 16), // c.sd x9, 16(x8)
+            c_cl(3, 2, 0, 16), // c.ld x10, 16(x8)
+            c_clw(6, 1, 0, 4), // c.sw x9, 4(x8)
+            c_clw(2, 3, 0, 4), // c.lw x11, 4(x8)
+        ]));
+        bytes.extend_from_slice(&words_to_bytes(&[
+            enc_u(0x2, 2, 0x37), // lui x2, 0x2 (sp = 0x2000)
+        ]));
+        bytes.extend_from_slice(&halves_to_bytes(&[
+            c_sdsp(9, 8),   // c.sdsp x9, 8(sp)
+            c_ldsp(13, 8),  // c.ldsp x13, 8(sp) — bug #8: offset is 8, not 64
+            c_swsp(9, 24),  // c.swsp x9, 24(sp)
+            c_lwsp(14, 24), // c.lwsp x14, 24(sp)
+        ]));
+        let mut cpu = cpu_with_bytes(&bytes);
+        assert_eq!(cpu.run(11), RunOutcome::Completed);
+        assert_eq!(cpu.reg(10), 42);
+        assert_eq!(cpu.reg(11), 42);
+        assert_eq!(cpu.reg(13), 42);
+        assert_eq!(cpu.reg(14), 42);
+        assert_eq!(cpu.bus.read_u64(0x2010), Ok(42));
+        assert_eq!(cpu.bus.read_u32(0x2004), Ok(42));
+        assert_eq!(cpu.bus.read_u64(0x2008), Ok(42));
+        assert_eq!(cpu.bus.read_u32(0x2018), Ok(42));
+    }
+
+    #[test]
+    fn compressed_immediate_and_shift_ops() {
+        // c.li x1, -5; c.addiw x1, 2; then x11 as the shift working
+        // register (rd' fields only cover x8..x15, so rd_p=3 is x11):
+        // c.lui x11, 1; c.slli x11, 3; c.srli x11, 2; c.srai x11, 1;
+        // c.andi x11, 0xf.
+        let bytes = halves_to_bytes(&[
+            c_ci(2, 1, (-5i16 as u16) & 0x3f, 1), // c.li x1, -5
+            c_ci(1, 1, 2, 1),                     // c.addiw x1, 2
+            c_ci(3, 11, 1, 1),                    // c.lui x11, 1
+            c_ci(0, 11, 3, 2),                    // c.slli x11, 3
+            c_cb_shift(0, 3, 2),                  // c.srli x11, 2
+            c_cb_shift(1, 3, 1),                  // c.srai x11, 1
+            c_andi(3, 0xf),                       // c.andi x11, 0xf
+        ]);
+        let mut cpu = cpu_with_bytes(&bytes);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(1), (-5i64) as u64);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(1), (-3i64) as u64); // -5 + 2, sign-extended
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(11), 0x1000);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(11), 0x8000);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(11), 0x2000); // srli
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(11), 0x1000); // srai
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(11), 0); // andi 0xf
+    }
+
+    #[test]
+    fn compressed_ca_arithmetic() {
+        // x8 = 6, x9 = 4 via 32-bit setup; then c.sub/c.xor/c.or/c.and
+        // and c.subw/c.addw on x8/x9.
+        let mut bytes = words_to_bytes(&[
+            enc_i(6, 0, 0, 8, 0x13), // addi x8, x0, 6
+            enc_i(4, 0, 0, 9, 0x13), // addi x9, x0, 4
+        ]);
+        bytes.extend_from_slice(&halves_to_bytes(&[
+            c_ca(0, 0, 0, 1), // c.sub x8, x9 -> 2
+            c_ca(1, 0, 0, 1), // c.xor x8, x9 -> 6
+            c_ca(2, 0, 0, 1), // c.or x8, x9 -> 6
+            c_ca(3, 0, 0, 1), // c.and x8, x9 -> 4
+            c_ca(0, 1, 0, 1), // c.subw x8, x9 -> 0
+            c_ca(1, 1, 0, 1), // c.addw x8, x9 -> 4
+        ]));
+        let mut cpu = cpu_with_bytes(&bytes);
+        assert_eq!(cpu.run(8), RunOutcome::Completed);
+        assert_eq!(cpu.reg(8), 4);
+        // Intermediate results, checked by re-running stepwise:
+        let mut bytes = words_to_bytes(&[enc_i(6, 0, 0, 8, 0x13), enc_i(4, 0, 0, 9, 0x13)]);
+        bytes.extend_from_slice(&halves_to_bytes(&[c_ca(0, 0, 0, 1)]));
+        let mut cpu = cpu_with_bytes(&bytes);
+        assert_eq!(cpu.run(3), RunOutcome::Completed);
+        assert_eq!(cpu.reg(8), 2); // 6 - 4
+    }
+
+    #[test]
+    fn compressed_addi16sp_and_lui_sign_extension() {
+        // lui x2, 0x2 (sp = 0x2000); c.addi16sp 32 -> 0x2020;
+        // c.addi16sp -16 -> 0x2010; c.lui x1, -1 -> 0xffff...f000.
+        let mut bytes = words_to_bytes(&[enc_u(0x2, 2, 0x37)]);
+        bytes.extend_from_slice(&halves_to_bytes(&[
+            c_addi16sp(32),
+            c_addi16sp(-16),
+            c_ci(3, 1, 0x3f, 1), // c.lui x1, -1 (imm6 0x3f = -1)
+        ]));
+        let mut cpu = cpu_with_bytes(&bytes);
+        assert_eq!(cpu.run(4), RunOutcome::Completed);
+        assert_eq!(cpu.reg(2), 0x2010);
+        assert_eq!(cpu.reg(1), 0xffff_ffff_ffff_f000);
+    }
+
+    #[test]
+    fn compressed_mv_and_add() {
+        // c.mv x1, x2 (x2 = 7); c.add x1, x3 (x3 = 5) -> 12.
+        let bytes = halves_to_bytes(&[
+            c_ci(2, 2, 7, 1), // c.li x2, 7
+            c_ci(2, 3, 5, 1), // c.li x3, 5
+            c_cr(1, 2, 0),    // c.mv x1, x2
+            c_cr(1, 3, 1),    // c.add x1, x3
+        ]);
+        let mut cpu = cpu_with_bytes(&bytes);
+        assert_eq!(cpu.run(4), RunOutcome::Completed);
+        assert_eq!(cpu.reg(1), 12);
+    }
+
+    #[test]
+    fn compressed_control_flow() {
+        // c.j +6 skips two c.addi; c.beqz/c.bnez taken and not taken;
+        // c.jr and c.jalr land and set the link to pc+2.
+        let bytes = halves_to_bytes(&[
+            c_cj(5, 6),           // 0x1000: c.j +6 -> 0x1006
+            c_ci(0, 1, 1, 1),     // 0x1002: c.addi x1, 1 (skipped)
+            c_ci(0, 2, 1, 1),     // 0x1004: c.addi x2, 1 (skipped)
+            c_ci(0, 3, 7, 1),     // 0x1006: c.addi x3, 7
+            c_cb_branch(6, 0, 4), // 0x1008: c.beqz x8, +4 (x8==0, taken)
+            c_ci(0, 4, 1, 1),     // 0x100a: c.addi x4, 1 (skipped)
+            c_ci(0, 5, 9, 1),     // 0x100c: c.addi x5, 9
+            c_cb_branch(7, 0, 4), // 0x100e: c.bnez x8, +4 (x8==0, not taken)
+            c_ci(0, 6, 3, 1),     // 0x1010: c.addi x6, 3
+        ]);
+        let mut cpu = cpu_with_bytes(&bytes);
+        assert_eq!(cpu.run(6), RunOutcome::Completed);
+        assert_eq!(cpu.reg(1), 0);
+        assert_eq!(cpu.reg(2), 0);
+        assert_eq!(cpu.reg(3), 7);
+        assert_eq!(cpu.reg(4), 0);
+        assert_eq!(cpu.reg(5), 9);
+        assert_eq!(cpu.reg(6), 3);
+        assert_eq!(cpu.pc, 0x1012);
+    }
+
+    #[test]
+    fn compressed_jr_and_jalr() {
+        // Layout: lui x1 / addi x1, 0x10 (@0x1000..0x1008),
+        // c.jr x1 (@0x1008) -> 0x1010, three c.nop padding halves
+        // (@0x100a..0x1010), c.addi x3, 9 (@0x1010), lui x4 / addi x4,
+        // 0x1c (@0x1012..0x101a), c.jalr x1, x4 (@0x101a) -> 0x101c
+        // with link pc+2, c.nop (@0x101c), c.addi x5, 1 (@0x101e).
+        let mut bytes = words_to_bytes(&[
+            enc_u(0x1, 1, 0x37),        // lui x1, 0x1 -> 0x1000
+            enc_i(0x10, 1, 0, 1, 0x13), // addi x1, x1, 0x10 -> 0x1010
+        ]);
+        bytes.extend_from_slice(&halves_to_bytes(&[c_cr(1, 0, 0)])); // c.jr x1
+        bytes.extend_from_slice(&halves_to_bytes(&[0x0001, 0x0001, 0x0001]));
+        bytes.extend_from_slice(&halves_to_bytes(&[
+            c_ci(0, 3, 9, 1), // 0x1010: c.addi x3, 9
+        ]));
+        bytes.extend_from_slice(&words_to_bytes(&[
+            enc_u(0x1, 4, 0x37),        // 0x1012: lui x4, 0x1 -> 0x1000
+            enc_i(0x1c, 4, 0, 4, 0x13), // 0x1016: addi x4, x4, 0x1c -> 0x101c
+        ]));
+        bytes.extend_from_slice(&halves_to_bytes(&[c_cr(4, 0, 1)])); // 0x101a: c.jalr x1, x4 (rs1=x4 in bits[11:7], rs2=0)
+        bytes.extend_from_slice(&halves_to_bytes(&[
+            0x0001,           // 0x101c: c.nop (jalr landing spot)
+            c_ci(0, 5, 1, 1), // 0x101e: c.addi x5, 1
+        ]));
+        let mut cpu = cpu_with_bytes(&bytes);
+        assert_eq!(cpu.run(3), RunOutcome::Completed);
+        assert_eq!(cpu.pc, 0x1010);
+        assert_eq!(cpu.step(), StepOutcome::Ran); // c.addi x3, 9
+        assert_eq!(cpu.reg(3), 9);
+        assert_eq!(cpu.step(), StepOutcome::Ran); // lui x4
+        assert_eq!(cpu.step(), StepOutcome::Ran); // addi x4
+        assert_eq!(cpu.reg(4), 0x101c);
+        assert_eq!(cpu.step(), StepOutcome::Ran); // c.jalr x1, x4
+        assert_eq!(cpu.pc, 0x101c);
+        assert_eq!(cpu.reg(1), 0x101c); // link = pc+2, not pc+4
+        assert_eq!(cpu.step(), StepOutcome::Ran); // c.nop
+        assert_eq!(cpu.pc, 0x101e);
+        assert_eq!(cpu.step(), StepOutcome::Ran); // c.addi x5, 1
+        assert_eq!(cpu.reg(5), 1);
+    }
+
+    #[test]
+    fn compressed_ebreak_advances_by_two() {
+        let bytes = halves_to_bytes(&[0x9002]); // c.ebreak
+        let mut cpu = cpu_with_bytes(&bytes);
+        assert_eq!(cpu.step(), StepOutcome::Ebreak);
+        assert_eq!(cpu.pc, 0x1002);
+    }
+
+    #[test]
+    fn compressed_illegal_traps_with_halfword_tval() {
+        // c.fld (0x2000) is F — Round 4, so it traps as illegal with
+        // the halfword (not an expanded word) as tval.
+        let bytes = halves_to_bytes(&[0x2000]);
+        let mut cpu = cpu_with_bytes(&bytes);
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, 0x2000))
+        );
+        assert_eq!(cpu.pc, 0x1000);
+        // All-zero halfword: permanently reserved.
+        let bytes = halves_to_bytes(&[0x0000]);
+        let mut cpu = cpu_with_bytes(&bytes);
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, 0))
+        );
+    }
+
+    #[test]
+    fn mixed_width_fetch_at_two_byte_boundary() {
+        // c.addi x1, 1 (2 bytes @0x1000), then a 32-bit addi at
+        // 0x1002 (2-byte-aligned, not 4-byte-aligned), then c.addi.
+        let mut bytes = halves_to_bytes(&[c_ci(0, 1, 1, 1)]);
+        bytes.extend_from_slice(&words_to_bytes(&[enc_i(5, 2, 0, 2, 0x13)]));
+        bytes.extend_from_slice(&halves_to_bytes(&[c_ci(0, 3, 2, 1)]));
+        let mut cpu = cpu_with_bytes(&bytes);
+        assert_eq!(cpu.run(3), RunOutcome::Completed);
+        assert_eq!(cpu.reg(1), 1);
+        assert_eq!(cpu.reg(2), 5);
+        assert_eq!(cpu.reg(3), 2);
+        assert_eq!(cpu.pc, 0x1008);
+        // And a 32-bit jal landing on a compressed instruction at a
+        // 2-byte boundary: jal x0, +8 from 0x1000 lands at 0x1008.
+        let mut bytes = words_to_bytes(&[enc_j(8, 0)]);
+        bytes.extend_from_slice(&halves_to_bytes(&[c_ci(0, 1, 1, 1), c_ci(0, 2, 1, 1)]));
+        bytes.extend_from_slice(&halves_to_bytes(&[c_ci(0, 3, 4, 1)]));
+        let mut cpu = cpu_with_bytes(&bytes);
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        assert_eq!(cpu.reg(1), 0);
+        assert_eq!(cpu.reg(2), 0);
+        assert_eq!(cpu.reg(3), 4);
+        assert_eq!(cpu.pc, 0x100a);
+    }
+
+    #[test]
+    fn misa_reports_mac() {
+        let cpu = cpu_with(&[]);
+        let misa = cpu.csrs.raw(CSR_MISA);
+        // MXL=2 (64-bit) and A/C/I/M/S/U bits set; F/D not yet.
+        assert_eq!(misa >> 62, 2);
+        for bit in [0, 2, 8, 12, 18, 20] {
+            assert_ne!(misa & (1 << bit), 0, "misa bit {bit} should be set");
+        }
+        for bit in [5, 3] {
+            assert_eq!(misa & (1 << bit), 0, "misa bit {bit} should be clear");
+        }
     }
 }

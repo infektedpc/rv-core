@@ -1,10 +1,20 @@
-//! Table-driven decoder for RV64I + Zicsr.
+//! Table-driven decoder for RV64IMAC + Zicsr.
 //!
 //! Decoding and execution are separate steps: [`decode`] turns a raw
 //! 32-bit word into an [`Instruction`]; the CPU executes that. Unknown
-//! or reserved encodings — including the M/A/C/F/D opcodes, which land
-//! in later rounds — decode to [`Instruction::Illegal`] and trap as
+//! or reserved encodings — including the F/D opcodes, which land in a
+//! later round — decode to [`Instruction::Illegal`] and trap as
 //! `IllegalInstruction` instead of panicking.
+//!
+//! Compressed (RVC) instructions are handled by [`expand_compressed`],
+//! which expands a 16-bit halfword into its 32-bit equivalent (ported
+//! from the proven core, including its fixed bugs: the c.addi4spn
+//! register field, c.ldsp/c.lwsp immediate fields, the CA-format
+//! selector bit, c.srli's funct3, c.lui's sign extension). The CPU
+//! decodes the expansion with the same [`decode`] table, so a
+//! compressed instruction executes exactly like its 32-bit form, only
+//! with a 2-byte fall-through. F/D compressed forms (c.fld/c.fsd and
+//! the *sp variants) expand to `None` until Round 4 implements F/D.
 //!
 //! Immediate extraction follows the proven core exactly, including the
 //! fixes the kernel boot forced: LUI/AUIPC sign-extend the 20-bit
@@ -102,7 +112,7 @@ pub enum CsrSrc {
     Imm(u64),
 }
 
-/// One decoded RV64I (+ Zicsr) instruction.
+/// One decoded RV64IMAC (+ Zicsr) instruction.
 ///
 /// `funct7` is carried on the shift-immediate variants so execution can
 /// tell SRLI from SRAI (and the W forms apart) without re-reading the raw
@@ -182,7 +192,20 @@ pub enum Instruction {
         rd: usize,
         src: CsrSrc,
     },
-    /// Unknown, reserved, or not-yet-implemented (M/A/C/F/D) encoding.
+    /// A-extension atomic memory operation (opcode 0x2f): AMO, LR, or
+    /// SC. `funct5` is bits [6:2] of `funct7` (the operation selector);
+    /// `aq`/`rl` are the acquire/release bits (funct7 bits 1/0).
+    /// Ordering is a no-op on this single-hart in-order emulator.
+    Amo {
+        funct3: u32,
+        funct5: u32,
+        aq: bool,
+        rl: bool,
+        rd: usize,
+        rs1: usize,
+        rs2: usize,
+    },
+    /// Unknown, reserved, or not-yet-implemented (F/D) encoding.
     /// Carries the raw word for `mtval`.
     Illegal(u32),
 }
@@ -292,27 +315,60 @@ pub fn decode(raw: u32) -> Instruction {
             | (0x00, 6)
             | (0x00, 7)
             | (0x20, 0)
-            | (0x20, 5) => Instruction::Op {
+            | (0x20, 5)
+            // funct7 0x01 is M (mul/div/rem), all eight funct3 values.
+            | (0x01, 0)
+            | (0x01, 1)
+            | (0x01, 2)
+            | (0x01, 3)
+            | (0x01, 4)
+            | (0x01, 5)
+            | (0x01, 6)
+            | (0x01, 7) => Instruction::Op {
                 funct3: f.funct3,
                 funct7: f.funct7,
                 rd: f.rd,
                 rs1: f.rs1,
                 rs2: f.rs2,
             },
-            // funct7 0x01 is M (mul/div) — Round 3.
             _ => Instruction::Illegal(raw),
         },
         0x3b => match (f.funct7, f.funct3) {
-            (0x00, 0) | (0x00, 1) | (0x00, 5) | (0x20, 0) | (0x20, 5) => Instruction::OpW {
-                funct3: f.funct3,
-                funct7: f.funct7,
-                rd: f.rd,
-                rs1: f.rs1,
-                rs2: f.rs2,
-            },
-            // funct7 0x01 is M (mulw/divw) — Round 3.
+            (0x00, 0) | (0x00, 1) | (0x00, 5) | (0x20, 0) | (0x20, 5)
+            // funct7 0x01 is M (mulw/divw/remw); funct3 1/2/3 have no
+            // W-form multiply/divide.
+            | (0x01, 0) | (0x01, 4) | (0x01, 5) | (0x01, 6) | (0x01, 7) => {
+                Instruction::OpW {
+                    funct3: f.funct3,
+                    funct7: f.funct7,
+                    rd: f.rd,
+                    rs1: f.rs1,
+                    rs2: f.rs2,
+                }
+            }
             _ => Instruction::Illegal(raw),
         },
+        0x2f => {
+            // AMO / LR / SC. funct3 2 = W, 3 = D; funct5 (funct7 bits
+            // [6:2]) selects the operation; aq/rl (funct7 bits 1/0)
+            // are accepted and ignored (single hart, in-order).
+            let funct5 = f.funct7 >> 2;
+            let ok = matches!(f.funct3, 2 | 3)
+                && matches!(funct5, 0 | 1 | 2 | 3 | 4 | 8 | 12 | 16 | 20 | 24 | 28);
+            if !ok {
+                Instruction::Illegal(raw)
+            } else {
+                Instruction::Amo {
+                    funct3: f.funct3,
+                    funct5,
+                    aq: f.funct7 & 0x2 != 0,
+                    rl: f.funct7 & 0x1 != 0,
+                    rd: f.rd,
+                    rs1: f.rs1,
+                    rs2: f.rs2,
+                }
+            }
+        }
         0x0f => match f.funct3 {
             0 => Instruction::Fence,
             1 => Instruction::FenceI,
@@ -364,9 +420,325 @@ pub fn decode(raw: u32) -> Instruction {
             },
             _ => Instruction::Illegal(raw),
         },
-        // 0x2f (AMO), 0x07/0x27/0x43/0x47/0x4b/0x4f/0x53 (F/D),
-        // and the RVC quadrants (low bits != 0b11) are not RV64I.
+        // 0x07/0x27/0x43/0x47/0x4b/0x4f/0x53 (F/D) are not RV64IMAC.
         _ => Instruction::Illegal(raw),
+    }
+}
+
+/// Expand a 16-bit RVC instruction into its 32-bit equivalent.
+/// Returns `None` for reserved encodings and for the F/D forms
+/// (c.fld/c.fsd/c.fldsp/c.fsdsp), which land with Round 4.
+///
+/// Ported from the proven core (`rv64emu::cpu::expand_compressed`),
+/// including the fixes the kernel boot forced there; the comments
+/// below mark each one. The expansion is purely syntactic — the CPU
+/// decodes the returned word with [`decode`] and executes it with a
+/// 2-byte fall-through, so compressed control flow (C.J, C.JALR,
+/// C.BEQZ/C.BNEZ) sets the next PC exactly like its 32-bit form.
+pub fn expand_compressed(insn: u16) -> Option<u32> {
+    let op = insn & 0x3;
+    let funct3 = (insn >> 13) & 0x7;
+    let rd_rs1 = ((insn >> 7) & 0x1f) as u32;
+    let rs2 = ((insn >> 2) & 0x1f) as u32;
+    // Compressed register fields (x8..x15).
+    // In quadrant 0, bits[9:7] are rs1' and bits[4:2] are rd' (loads) /
+    // rs2' (stores). In quadrant 1, bits[9:7] are rs1' (branches).
+    let rdp = 8 + ((insn >> 7) & 0x7) as u32;
+    let rs2p = 8 + ((insn >> 2) & 0x7) as u32;
+    let rs1p = rdp;
+
+    let enc_r = |funct7: u32, rs2: u32, rs1: u32, funct3: u32, rd: u32, opcode: u32| {
+        (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode
+    };
+    let enc_i = |imm: u32, rs1: u32, funct3: u32, rd: u32, opcode: u32| {
+        ((imm & 0xfff) << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode
+    };
+    let enc_s = |imm: u32, rs2: u32, rs1: u32, funct3: u32, opcode: u32| {
+        (((imm >> 5) & 0x7f) << 25)
+            | (rs2 << 20)
+            | (rs1 << 15)
+            | (funct3 << 12)
+            | ((imm & 0x1f) << 7)
+            | opcode
+    };
+    let enc_b = |imm: u32, rs2: u32, rs1: u32, funct3: u32, opcode: u32| {
+        (((imm >> 12) & 1) << 31)
+            | (((imm >> 5) & 0x3f) << 25)
+            | (rs2 << 20)
+            | (rs1 << 15)
+            | (funct3 << 12)
+            | (((imm >> 1) & 0xf) << 8)
+            | (((imm >> 11) & 1) << 7)
+            | opcode
+    };
+    let enc_j = |imm: u32, rd: u32, opcode: u32| {
+        (((imm >> 20) & 1) << 31)
+            | (((imm >> 1) & 0x3ff) << 21)
+            | (((imm >> 11) & 1) << 20)
+            | (((imm >> 12) & 0xff) << 12)
+            | (rd << 7)
+            | opcode
+    };
+    let enc_u = |imm: u32, rd: u32, opcode: u32| (imm & 0xfffff000) | (rd << 7) | opcode;
+
+    match op {
+        0 => match funct3 {
+            0 => {
+                // c.addi4spn: rd' = x2 + nzuimm (0 is reserved).
+                // rd' is bits[4:2] (rs2p), NOT bits[9:7] (rdp, which
+                // here holds immediate bits): using rdp made
+                // `addi s0, sp, 0x40` (0x0080) expand to
+                // `addi s1, sp, 0x40`, so s0 stayed stale and a later
+                // `sd a1, -0x38(s0)` wrote to the wrong stack slot,
+                // clobbering the saved ra with 0x60.
+                let nzuimm = (((insn >> 5) & 0x1) << 2)
+                    | (((insn >> 6) & 0x1) << 3)
+                    | (((insn >> 7) & 0xf) << 6)
+                    | (((insn >> 11) & 0x3) << 4);
+                if nzuimm == 0 {
+                    return None;
+                }
+                Some(enc_i(nzuimm as u32, 2, 0, rs2p, 0x13))
+            }
+            // c.fld is F — Round 4.
+            1 => None,
+            2 => {
+                // c.lw
+                let imm = (((insn >> 10) & 0x7) << 3)
+                    | (((insn >> 6) & 0x1) << 2)
+                    | (((insn >> 5) & 0x1) << 6);
+                Some(enc_i(imm as u32, rdp, 2, rs2p, 0x03))
+            }
+            3 => {
+                // c.ld (RV64; this encoding is c.flw in RV32)
+                let imm = (((insn >> 10) & 0x7) << 3) | (((insn >> 5) & 0x3) << 6);
+                Some(enc_i(imm as u32, rdp, 3, rs2p, 0x03))
+            }
+            // c.fsd is F — Round 4.
+            5 => None,
+            6 => {
+                // c.sw
+                let imm = (((insn >> 10) & 0x7) << 3)
+                    | (((insn >> 6) & 0x1) << 2)
+                    | (((insn >> 5) & 0x1) << 6);
+                Some(enc_s(imm as u32, rs2p, rdp, 2, 0x23))
+            }
+            7 => {
+                // c.sd
+                let imm = (((insn >> 10) & 0x7) << 3) | (((insn >> 5) & 0x3) << 6);
+                Some(enc_s(imm as u32, rs2p, rdp, 3, 0x23))
+            }
+            _ => None, // funct3 4 is reserved in RV64 (c.flw is RV32-only)
+        },
+        1 => match funct3 {
+            0 => {
+                // c.addi (rd==0 is c.nop)
+                let imm = sext(
+                    ((((insn >> 12) & 0x1) << 5) | ((insn >> 2) & 0x1f)) as u64,
+                    6,
+                ) as u32;
+                Some(enc_i(imm, rd_rs1, 0, rd_rs1, 0x13))
+            }
+            1 => {
+                // c.addiw (RV64; this encoding is c.jal in RV32)
+                let imm = sext(
+                    ((((insn >> 12) & 0x1) << 5) | ((insn >> 2) & 0x1f)) as u64,
+                    6,
+                ) as u32;
+                Some(enc_i(imm, rd_rs1, 0, rd_rs1, 0x1b))
+            }
+            2 => {
+                // c.li (rd==0 is a HINT, still expands)
+                let imm = sext(
+                    ((((insn >> 12) & 0x1) << 5) | ((insn >> 2) & 0x1f)) as u64,
+                    6,
+                ) as u32;
+                Some(enc_i(imm, 0, 0, rd_rs1, 0x13))
+            }
+            3 => {
+                if rd_rs1 == 2 {
+                    // c.addi16sp
+                    let imm = sext(
+                        ((((insn >> 12) & 0x1) << 9)
+                            | (((insn >> 2) & 0x1) << 5)
+                            | (((insn >> 3) & 0x3) << 7)
+                            | (((insn >> 5) & 0x1) << 6)
+                            | (((insn >> 6) & 0x1) << 4)) as u64,
+                        10,
+                    ) as u32;
+                    if imm == 0 {
+                        return None;
+                    }
+                    Some(enc_i(imm, 2, 0, 2, 0x13))
+                } else {
+                    // c.lui: the immediate is 6 bits (insn[12] and
+                    // insn[6:2]), sign-extended, then shifted left 12:
+                    // rd = sext(imm6, 6) << 12. The kernel's
+                    // `lui a4, 0xfffff` (halfword 0x777d) has imm6 = 63
+                    // = -1, so a4 = 0xfffffffffffff000; without the sign
+                    // extension it gave 0x3f000 and the kernel's bltu
+                    // bound check tripped its BUG.
+                    let imm6 = (((insn >> 12) & 0x1) << 5) | ((insn >> 2) & 0x1f);
+                    let imm = (sext(imm6 as u64, 6) << 12) as u32;
+                    if rd_rs1 == 0 || imm == 0 {
+                        return None;
+                    }
+                    Some(enc_u(imm, rd_rs1, 0x37))
+                }
+            }
+            4 => {
+                let funct2 = (insn >> 10) & 0x3;
+                let shamt = (((insn >> 12) & 0x1) << 5) | ((insn >> 2) & 0x1f);
+                match funct2 {
+                    // c.srli: funct3 5, not 1 (slli) — the proven
+                    // core's bug #10. shamt==0 is a HINT, still legal.
+                    0 => Some(enc_i(shamt as u32, rdp, 5, rdp, 0x13)),
+                    1 => Some(enc_i(shamt as u32 | 0x400, rdp, 5, rdp, 0x13)), // c.srai
+                    2 => {
+                        // c.andi
+                        let imm = sext(
+                            ((((insn >> 12) & 0x1) << 5) | ((insn >> 2) & 0x1f)) as u64,
+                            6,
+                        ) as u32;
+                        Some(enc_i(imm, rdp, 7, rdp, 0x13))
+                    }
+                    3 => {
+                        // CA-format arithmetic: bits[6:5] select the op,
+                        // bit[12] selects the W (32-bit) variants — the
+                        // proven core's bug #7 was reading bit 10
+                        // instead of bit 12, so c.sub/c.subw encoded as
+                        // add/addw.
+                        let sub = (insn >> 5) & 0x3;
+                        let funct = (insn >> 12) & 0x1;
+                        match (sub, funct) {
+                            (0, 0) => Some(enc_r(0x20, rs2p, rdp, 0, rdp, 0x33)), // c.sub
+                            (1, 0) => Some(enc_r(0x00, rs2p, rdp, 4, rdp, 0x33)), // c.xor
+                            (2, 0) => Some(enc_r(0x00, rs2p, rdp, 6, rdp, 0x33)), // c.or
+                            (3, 0) => Some(enc_r(0x00, rs2p, rdp, 7, rdp, 0x33)), // c.and
+                            (0, 1) => Some(enc_r(0x20, rs2p, rdp, 0, rdp, 0x3b)), // c.subw
+                            (1, 1) => Some(enc_r(0x00, rs2p, rdp, 0, rdp, 0x3b)), // c.addw
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            5 => {
+                // c.j
+                let imm = sext(
+                    ((((insn >> 12) & 0x1) << 11)
+                        | (((insn >> 11) & 0x1) << 4)
+                        | (((insn >> 9) & 0x3) << 8)
+                        | (((insn >> 8) & 0x1) << 10)
+                        | (((insn >> 7) & 0x1) << 6)
+                        | (((insn >> 6) & 0x1) << 7)
+                        | (((insn >> 3) & 0x7) << 1)
+                        | (((insn >> 2) & 0x1) << 5)) as u64,
+                    12,
+                ) as u32;
+                Some(enc_j(imm, 0, 0x6f))
+            }
+            6 => {
+                // c.beqz
+                let imm = sext(
+                    ((((insn >> 12) & 0x1) << 8)
+                        | (((insn >> 10) & 0x3) << 3)
+                        | (((insn >> 5) & 0x3) << 6)
+                        | (((insn >> 3) & 0x3) << 1)
+                        | (((insn >> 2) & 0x1) << 5)) as u64,
+                    9,
+                ) as u32;
+                Some(enc_b(imm, 0, rs1p, 0, 0x63))
+            }
+            7 => {
+                // c.bnez
+                let imm = sext(
+                    ((((insn >> 12) & 0x1) << 8)
+                        | (((insn >> 10) & 0x3) << 3)
+                        | (((insn >> 5) & 0x3) << 6)
+                        | (((insn >> 3) & 0x3) << 1)
+                        | (((insn >> 2) & 0x1) << 5)) as u64,
+                    9,
+                ) as u32;
+                Some(enc_b(imm, 0, rs1p, 1, 0x63))
+            }
+            _ => None,
+        },
+        2 => match funct3 {
+            0 => {
+                // c.slli (shamt==0 is a HINT, still expands)
+                let shamt = (((insn >> 12) & 0x1) << 5) | ((insn >> 2) & 0x1f);
+                Some(enc_i(shamt as u32, rd_rs1, 1, rd_rs1, 0x13))
+            }
+            // c.fldsp is F — Round 4.
+            1 => None,
+            2 => {
+                // c.lwsp: uimm[5]=insn[12], uimm[4:2]=insn[6:4],
+                // uimm[7:6]=insn[3:2]. rd==0 is reserved.
+                if rd_rs1 == 0 {
+                    return None;
+                }
+                let imm = (((insn >> 12) & 0x1) << 5)
+                    | (((insn >> 4) & 0x7) << 2)
+                    | (((insn >> 2) & 0x3) << 6);
+                Some(enc_i(imm as u32, 2, 2, rd_rs1, 0x03))
+            }
+            3 => {
+                // c.ldsp (RV64; this encoding is c.flwsp in RV32):
+                // uimm[5]=insn[12], uimm[4:3]=insn[6:5],
+                // uimm[8:6]=insn[4:2]. (The <<6/<<3 fields were swapped
+                // in the proven core's bug #8: ldsp ra, 8(sp) decoded
+                // as offset 64, so the kernel's saved ra came back 0.)
+                // rd==0 is reserved.
+                if rd_rs1 == 0 {
+                    return None;
+                }
+                let imm = (((insn >> 12) & 0x1) << 5)
+                    | (((insn >> 5) & 0x3) << 3)
+                    | (((insn >> 2) & 0x7) << 6);
+                Some(enc_i(imm as u32, 2, 3, rd_rs1, 0x03))
+            }
+            4 => {
+                let funct = (insn >> 12) & 0x1;
+                if funct == 0 {
+                    if rs2 == 0 {
+                        // c.jr (rs1==0 is reserved)
+                        if rd_rs1 == 0 {
+                            return None;
+                        }
+                        Some(enc_i(0, rd_rs1, 0, 0, 0x67))
+                    } else {
+                        // c.mv (rd==0 is a HINT, still expands)
+                        Some(enc_r(0, rs2, 0, 0, rd_rs1, 0x33))
+                    }
+                } else if rs2 == 0 {
+                    if rd_rs1 == 0 {
+                        // c.ebreak
+                        Some(0x0010_0073)
+                    } else {
+                        // c.jalr
+                        Some(enc_i(0, rd_rs1, 0, 1, 0x67))
+                    }
+                } else {
+                    // c.add
+                    Some(enc_r(0, rs2, rd_rs1, 0, rd_rs1, 0x33))
+                }
+            }
+            // c.fsdsp is F — Round 4.
+            5 => None,
+            6 => {
+                // c.swsp
+                let imm = (((insn >> 9) & 0xf) << 2) | (((insn >> 7) & 0x3) << 6);
+                Some(enc_s(imm as u32, rs2, 2, 2, 0x23))
+            }
+            7 => {
+                // c.sdsp
+                let imm = (((insn >> 10) & 0x7) << 3) | (((insn >> 7) & 0x7) << 6);
+                Some(enc_s(imm as u32, rs2, 2, 3, 0x23))
+            }
+            _ => None, // c.flwsp is RV32-only
+        },
+        _ => None,
     }
 }
 
@@ -511,20 +883,193 @@ mod tests {
     }
 
     #[test]
-    fn decode_future_extensions_are_illegal() {
-        // mul x1, x2, x3 (M, funct7 0x01)
+    fn decode_m_and_a_are_legal_f_still_illegal() {
+        // mul x1, x2, x3 (M, funct7 0x01) decodes to Op, not Illegal.
         let mul = (0x01 << 25) | (3 << 20) | (2 << 15) | (1 << 7) | 0x33;
-        assert!(matches!(decode(mul), Instruction::Illegal(_)));
-        // lr.w (A)
-        let lr = (0x02 << 25) | (2 << 15) | (2 << 12) | (1 << 7) | 0x2f;
-        assert!(matches!(decode(lr), Instruction::Illegal(_)));
-        // flw (F)
+        assert_eq!(
+            decode(mul),
+            Instruction::Op {
+                funct3: 0,
+                funct7: 0x01,
+                rd: 1,
+                rs1: 2,
+                rs2: 3
+            }
+        );
+        // remuw x1, x2, x3 (M, W form)
+        let remuw = (0x01 << 25) | (3 << 20) | (2 << 15) | (7 << 12) | (1 << 7) | 0x3b;
+        assert_eq!(
+            decode(remuw),
+            Instruction::OpW {
+                funct3: 7,
+                funct7: 0x01,
+                rd: 1,
+                rs1: 2,
+                rs2: 3
+            }
+        );
+        // mulh.w does not exist: funct7 0x01 + funct3 1 in OP-32 is illegal.
+        let mulhw = (0x01 << 25) | (3 << 20) | (2 << 15) | (1 << 12) | (1 << 7) | 0x3b;
+        assert!(matches!(decode(mulhw), Instruction::Illegal(_)));
+        // lr.w (A, funct5 2 -> funct7 0x08, funct3 2) decodes to Amo.
+        let lr = (0x08 << 25) | (2 << 15) | (2 << 12) | (1 << 7) | 0x2f;
+        assert_eq!(
+            decode(lr),
+            Instruction::Amo {
+                funct3: 2,
+                funct5: 2,
+                aq: false,
+                rl: false,
+                rd: 1,
+                rs1: 2,
+                rs2: 0,
+            }
+        );
+        // amoadd.d with aq=1, rl=0 (funct7 = 0b00000_10 = 0x02).
+        let amoadd_aq = (0x02 << 25) | (3 << 20) | (2 << 15) | (3 << 12) | (1 << 7) | 0x2f;
+        assert_eq!(
+            decode(amoadd_aq),
+            Instruction::Amo {
+                funct3: 3,
+                funct5: 0,
+                aq: true,
+                rl: false,
+                rd: 1,
+                rs1: 2,
+                rs2: 3,
+            }
+        );
+        // Bad AMO funct3 (1) and bad funct5 (5) are illegal.
+        let bad_f3 = (0x02 << 25) | (2 << 15) | (1 << 12) | (1 << 7) | 0x2f;
+        assert!(matches!(decode(bad_f3), Instruction::Illegal(_)));
+        let bad_f5 = ((5 << 2) << 25) | (2 << 15) | (3 << 12) | (1 << 7) | 0x2f;
+        assert!(matches!(decode(bad_f5), Instruction::Illegal(_)));
+        // flw (F) is still illegal — Round 4.
         let flw = enc_i(0, 2, 2, 1, 0x07);
         assert!(matches!(decode(flw), Instruction::Illegal(_)));
         // unknown opcode 0x00
         assert!(matches!(decode(0x0000_0000), Instruction::Illegal(_)));
         // 16-bit (compressed) word: low bits != 0b11
         assert!(matches!(decode(0x0000_8081), Instruction::Illegal(_)));
+    }
+
+    #[test]
+    fn expand_compressed_spot_checks() {
+        // c.addi4spn: `addi s0, sp, 0x40` is halfword 0x0080 (the
+        // proven core's bug #16: rd' is bits[4:2], i.e. x8, not x9).
+        // Note funct7 is 2 here: decode() copies the raw word's
+        // bits[31:25], which for an ADDI are the immediate's top bits.
+        assert_eq!(
+            decode(expand_compressed(0x0080).unwrap()),
+            Instruction::OpImm {
+                funct3: 0,
+                funct7: 2,
+                rd: 8,
+                rs1: 2,
+                imm: 0x40,
+            }
+        );
+        // c.nop (0x0001) -> addi x0, x0, 0.
+        assert_eq!(
+            decode(expand_compressed(0x0001).unwrap()),
+            Instruction::OpImm {
+                funct3: 0,
+                funct7: 0,
+                rd: 0,
+                rs1: 0,
+                imm: 0,
+            }
+        );
+        // c.ldsp x13, 8(x2) is 0x66a2 (bug #8: offset is 8, not 64).
+        assert_eq!(
+            decode(expand_compressed(0x66a2).unwrap()),
+            Instruction::Load {
+                funct3: 3,
+                rd: 13,
+                rs1: 2,
+                imm: 8,
+            }
+        );
+        // c.lwsp x13, 8(x2) is 0x46a2.
+        assert_eq!(
+            decode(expand_compressed(0x46a2).unwrap()),
+            Instruction::Load {
+                funct3: 2,
+                rd: 13,
+                rs1: 2,
+                imm: 8,
+            }
+        );
+        // c.srli x8, 3 is 0x800d (bug #10: funct3 5, not 1).
+        assert_eq!(
+            decode(expand_compressed(0x800d).unwrap()),
+            Instruction::OpImm {
+                funct3: 5,
+                funct7: 0,
+                rd: 8,
+                rs1: 8,
+                imm: 3,
+            }
+        );
+        // c.sub x8, x9 is 0x8c05 (bug #7: funct7 0x20, not 0x00;
+        // the CA op selector is bits[6:5] with funct2=3 at [11:10]).
+        assert_eq!(
+            decode(expand_compressed(0x8c05).unwrap()),
+            Instruction::Op {
+                funct3: 0,
+                funct7: 0x20,
+                rd: 8,
+                rs1: 8,
+                rs2: 9,
+            }
+        );
+        // c.j +16 is 0xa801.
+        assert_eq!(
+            decode(expand_compressed(0xa801).unwrap()),
+            Instruction::Jal { rd: 0, imm: 16 }
+        );
+        // c.ebreak is 0x9002.
+        assert_eq!(
+            decode(expand_compressed(0x9002).unwrap()),
+            Instruction::Ebreak
+        );
+        // c.lui x1, -1 (imm6 0x3f, sign-extended) is 0x70fd:
+        // lui x1, 0xfffff -> 0xffff_ffff_ffff_f000.
+        assert_eq!(
+            decode(expand_compressed(0x70fd).unwrap()),
+            Instruction::Lui {
+                rd: 1,
+                imm: 0xffff_ffff_ffff_f000,
+            }
+        );
+    }
+
+    #[test]
+    fn expand_compressed_reserved_is_none() {
+        // All-zero halfword: permanently reserved as illegal.
+        assert_eq!(expand_compressed(0x0000), None);
+        // c.addi4spn with nzuimm==0 (0x0000 is the same word; use
+        // rd'=1 to show the immediate is what matters: 0x0004).
+        assert_eq!(expand_compressed(0x0004), None);
+        // c.fld / c.fsd / c.fldsp / c.fsdsp are F — Round 4.
+        assert_eq!(expand_compressed(0x2000), None); // c.fld
+        assert_eq!(expand_compressed(0xa000), None); // c.fsd
+        assert_eq!(expand_compressed(0x2002), None); // c.fldsp
+        assert_eq!(expand_compressed(0xa002), None); // c.fsdsp
+                                                     // c.lui with imm==0 (0x6081) and c.addi16sp with imm==0 (0x6101).
+        assert_eq!(expand_compressed(0x6081), None);
+        assert_eq!(expand_compressed(0x6101), None);
+        // c.lwsp / c.ldsp with rd==0 (0x4002 / 0x6002).
+        assert_eq!(expand_compressed(0x4002), None);
+        assert_eq!(expand_compressed(0x6002), None);
+        // c.jr with rs1==0 (0x8002).
+        assert_eq!(expand_compressed(0x8002), None);
+        // CA-format reserved W variants: (sub=2, funct=1) and
+        // (sub=3, funct=1) have no instruction.
+        assert_eq!(expand_compressed(0x9c41), None); // bit12=1, sub=2
+        assert_eq!(expand_compressed(0x9c61), None); // bit12=1, sub=3
+                                                     // Quadrant 0 funct3 4 is reserved in RV64.
+        assert_eq!(expand_compressed(0x8000), None);
     }
 
     #[test]
