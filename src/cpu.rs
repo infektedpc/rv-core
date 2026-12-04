@@ -1,10 +1,14 @@
-//! RV64IMAF CPU: architectural state and execution.
+//! RV64IMAFD CPU: architectural state and execution.
 //!
 //! Ported from the proven `rv64emu` core
-//! (`riscv-emulator-android/crates/rv64emu/src/cpu.rs`), RV64IMAF +
-//! Zicsr. D is deliberately NOT executed here — it decodes to
-//! `Instruction::Illegal` and traps as `IllegalInstruction`; it slots
-//! into `decode.rs` / `execute` in the D round.
+//! (`riscv-emulator-android/crates/rv64emu/src/cpu.rs`), RV64IMAFD +
+//! Zicsr. The D port carries the same fixes Round 4a made to the F
+//! port: the FMA opcode mapping (0x47 negates c, 0x4b negates a, 0x4f
+//! negates both — the proven core negated the wrong operand and read
+//! fmt off the opcode), rm-aware conversions (the proven core always
+//! truncated), live fflags, and bit-op FSGNJ (the proven core used
+//! float arithmetic). FMV.D.X does not exist — the proven core's
+//! 0x79 arm is deliberately NOT ported.
 //!
 //! Pure semantics: [`Cpu::step`] returns a [`StepOutcome`]; no I/O
 //! happens inside instruction handlers. Traps are *reported* to the
@@ -76,8 +80,8 @@ pub struct Cpu<B: MemoryBus> {
     /// Integer registers; x0 is hardwired to 0 (see [`Cpu::set_reg`]).
     pub regs: [u64; 32],
     /// Floating-point registers, raw bits. f32 values are NaN-boxed
-    /// (see [`Cpu::set_f32`]); F executes in `execute_fp`, D lands in
-    /// a later round (its state accessors are here now).
+    /// (see [`Cpu::set_f32`]); f64 values are stored raw
+    /// (see [`Cpu::set_f64`]).
     pub fregs: [u64; 32],
     pub pc: u64,
     pub privilege: PrivilegeMode,
@@ -93,11 +97,11 @@ pub struct Cpu<B: MemoryBus> {
 impl<B: MemoryBus> Cpu<B> {
     pub fn new(bus: B) -> Self {
         let mut csrs = CsrFile::new();
-        // misa: MXL=2 (64-bit) | A | C | F | I | M | S | U. The D bit
-        // is set by the round that implements it.
+        // misa: MXL=2 (64-bit) | A | C | D | F | I | M | S | U.
         let misa: u64 = (2u64 << 62)
             | (1 << 0)
             | (1 << 2)
+            | (1 << 3)
             | (1 << 5)
             | (1 << 8)
             | (1 << 12)
@@ -595,15 +599,34 @@ impl<B: MemoryBus> Cpu<B> {
                 self.execute_amo(funct3, funct5, rd, rs1, rs2, raw)?;
                 Ok(ExecResult::Next(next))
             }
-            Instruction::FloatLoad { rd, rs1, imm } => {
+            Instruction::FloatLoad {
+                rd,
+                rs1,
+                imm,
+                is_double,
+            } => {
                 let addr = self.reg(rs1).wrapping_add(imm as u64);
-                let v = self.bus.read_u32(addr)?;
-                self.set_f32(rd, f32::from_bits(v));
+                if is_double {
+                    let v = self.bus.read_u64(addr)?;
+                    self.set_f64(rd, f64::from_bits(v));
+                } else {
+                    let v = self.bus.read_u32(addr)?;
+                    self.set_f32(rd, f32::from_bits(v));
+                }
                 Ok(ExecResult::Next(next))
             }
-            Instruction::FloatStore { rs1, rs2, imm } => {
+            Instruction::FloatStore {
+                rs1,
+                rs2,
+                imm,
+                is_double,
+            } => {
                 let addr = self.reg(rs1).wrapping_add(imm as u64);
-                self.bus.write_u32(addr, self.fregs[rs2] as u32)?;
+                if is_double {
+                    self.bus.write_u64(addr, self.fregs[rs2])?;
+                } else {
+                    self.bus.write_u32(addr, self.fregs[rs2] as u32)?;
+                }
                 Ok(ExecResult::Next(next))
             }
             Instruction::Fma {
@@ -613,8 +636,9 @@ impl<B: MemoryBus> Cpu<B> {
                 rs1,
                 rs2,
                 rs3,
+                is_double,
             } => {
-                self.execute_fma(opcode, rd, rs1, rs2, rs3, raw)?;
+                self.execute_fma(opcode, rd, [rs1, rs2, rs3], is_double, raw)?;
                 Ok(ExecResult::Next(next))
             }
             Instruction::FloatOp {
@@ -806,20 +830,60 @@ impl<B: MemoryBus> Cpu<B> {
         }
     }
 
-    /// Execute one FMA.S instruction (opcodes 0x43/0x47/0x4b/0x4f).
-    /// Rounding is RNE (single-rounding via `f32::mul_add`); the
-    /// decoded `rm` is accepted and otherwise ignored, per the
-    /// rounding policy above.
+    /// Execute one FMA instruction (opcodes 0x43/0x47/0x4b/0x4f).
+    /// Rounding is RNE (single-rounding via `mul_add`); the decoded
+    /// `rm` is accepted and otherwise ignored, per the rounding policy
+    /// in the F section. `is_double` selects S (f32) vs D (f64).
+    /// `rs` is [rs1, rs2, rs3].
     fn execute_fma(
         &mut self,
         opcode: u32,
         rd: usize,
-        rs1: usize,
-        rs2: usize,
-        rs3: usize,
+        rs: [usize; 3],
+        is_double: bool,
         raw: u32,
     ) -> Result<(), Trap> {
-        let (orig_a, orig_b, orig_c) = (self.f32_of(rs1), self.f32_of(rs2), self.f32_of(rs3));
+        // The opcode selects which operand is negated — 0x47 negates
+        // c (FMSUB: a*b-c), 0x4b negates a (FNMSUB: -(a*b)+c), 0x4f
+        // negates both (FNMADD: -(a*b)-c). This is the Round 4a fix
+        // to the proven core, which negated the wrong operand and
+        // read fmt off the opcode instead of the fmt bits.
+        if is_double {
+            let (orig_a, orig_b, orig_c) =
+                (self.f64_of(rs[0]), self.f64_of(rs[1]), self.f64_of(rs[2]));
+            let (mut a, b, mut c) = (orig_a, orig_b, orig_c);
+            match opcode {
+                0x43 => {}      // FMADD:  a*b + c
+                0x47 => c = -c, // FMSUB:  a*b - c
+                0x4b => a = -a, // FNMSUB: -(a*b) + c
+                0x4f => {
+                    a = -a;
+                    c = -c;
+                } // FNMADD: -(a*b) - c
+                _ => return Err(self.illegal(raw)),
+            }
+            let any_nan = orig_a.is_nan() || orig_b.is_nan() || orig_c.is_nan();
+            let any_snan = f64_is_signaling_nan(orig_a)
+                || f64_is_signaling_nan(orig_b)
+                || f64_is_signaling_nan(orig_c);
+            let result = canon_f64(a.mul_add(b, c));
+            // Exact value as (hi, lo): the product is exact via
+            // TwoProd, and TwoSum gives the exact rounding error of
+            // adding c (lo = e + e2; see the f64 notes in ROUNDLOG).
+            let (p, e) = two_prod(a, b);
+            let (hi, e2) = two_sum(p, c);
+            // Exactness only from finite operands: an infinite
+            // operand makes the (infinite) result exact.
+            let inexact = orig_a.is_finite()
+                && orig_b.is_finite()
+                && orig_c.is_finite()
+                && (hi != result || (e + e2) != 0.0);
+            let invalid = any_snan || (result.is_nan() && !any_nan);
+            self.set_fp_flags_f64(result, inexact, invalid);
+            self.set_f64(rd, result);
+            return Ok(());
+        }
+        let (orig_a, orig_b, orig_c) = (self.f32_of(rs[0]), self.f32_of(rs[1]), self.f32_of(rs[2]));
         let (mut a, b, mut c) = (orig_a, orig_b, orig_c);
         match opcode {
             0x43 => {}      // FMADD:  a*b + c
@@ -846,6 +910,8 @@ impl<B: MemoryBus> Cpu<B> {
     }
 
     /// Execute one FP-OP instruction (opcode 0x53, single-precision).
+    /// Double-precision forms (odd funct7, plus FCVT.S.D 0x22) go to
+    /// [`Self::execute_fp_op_d`].
     fn execute_fp_op(
         &mut self,
         funct7: u32,
@@ -855,6 +921,9 @@ impl<B: MemoryBus> Cpu<B> {
         rs2: usize,
         raw: u32,
     ) -> Result<(), Trap> {
+        if funct7 & 1 == 1 || funct7 == 0x22 {
+            return self.execute_fp_op_d(funct7, funct3, rd, rs1, rs2, raw);
+        }
         match funct7 {
             0x00 | 0x04 | 0x08 | 0x0c => {
                 // FADD / FSUB / FMUL / FDIV (funct3 is rm, RNE here).
@@ -997,6 +1066,334 @@ impl<B: MemoryBus> Cpu<B> {
             }
             _ => Err(self.illegal(raw)),
         }
+    }
+
+    /// Execute one FP-OP instruction (opcode 0x53, double-precision:
+    /// odd funct7, plus FCVT.S.D 0x22). Mirrors the S executor, on
+    /// f64 with raw-bit storage (no NaN-boxing for doubles).
+    ///
+    /// Ported from the proven core's double paths, with the same
+    /// fixes as the S port: FSGNJ is a bit op (the proven core used
+    /// float arithmetic, which mangles NaN payloads and -0), FMIN /
+    /// FMAX use the spec's NaN / signed-zero rules (not Rust's
+    /// `min`/`max`), conversions are rm-aware (the proven core always
+    /// truncated), fflags are accumulated, and signaling NaNs
+    /// canonicalize with NV. FMV.D.X (0x79) does not exist and never
+    /// reaches here (the decoder rejects it).
+    fn execute_fp_op_d(
+        &mut self,
+        funct7: u32,
+        funct3: u32,
+        rd: usize,
+        rs1: usize,
+        rs2: usize,
+        raw: u32,
+    ) -> Result<(), Trap> {
+        match funct7 {
+            0x01 | 0x05 | 0x09 | 0x0d => {
+                // FADD.D / FSUB.D / FMUL.D / FDIV.D (funct3 is rm,
+                // RNE here).
+                let a = self.f64_of(rs1);
+                let b = self.f64_of(rs2);
+                let any_nan = a.is_nan() || b.is_nan();
+                let any_snan = f64_is_signaling_nan(a) || f64_is_signaling_nan(b);
+                let (result, inexact) = match funct7 {
+                    0x01 => {
+                        // TwoSum is exact only for finite operands;
+                        // an infinite operand makes the result exact
+                        // (inf, or NaN for inf-inf via `invalid`).
+                        let (_, lo) = two_sum(a, b);
+                        (a + b, a.is_finite() && b.is_finite() && lo != 0.0)
+                    }
+                    0x05 => {
+                        let (_, lo) = two_sum(a, -b);
+                        (a - b, a.is_finite() && b.is_finite() && lo != 0.0)
+                    }
+                    0x09 => {
+                        // Exact via integer mantissas: TwoProd
+                        // degrades for subnormal products (its
+                        // intermediates round), but the 106-bit
+                        // mantissa product is always exact. Non-finite
+                        // operands and zero operands give exact
+                        // results (inf, or an exact 0 product).
+                        let inexact = if !(a.is_finite() && b.is_finite()) || a == 0.0 || b == 0.0 {
+                            false
+                        } else {
+                            let r = a * b;
+                            r.is_infinite() || !exact_mul_eq(a, b, r)
+                        };
+                        (a * b, inexact)
+                    }
+                    _ => {
+                        // FDIV.D: finite nonzero / ±0 sets DZ.
+                        // Inexactness is exact: a/b is exact iff
+                        // result*b == a exactly (integer mantissas).
+                        // Division by zero and infinite operands are
+                        // exact (DZ / NV cover them).
+                        if b == 0.0 && a.is_finite() && a != 0.0 {
+                            self.set_fflags(FF_DZ);
+                        }
+                        let q = a / b;
+                        let inexact = if !(a.is_finite() && b.is_finite()) || b == 0.0 {
+                            false
+                        } else if q == 0.0 {
+                            a != 0.0
+                        } else {
+                            !exact_mul_eq(q, b, a)
+                        };
+                        (q, inexact)
+                    }
+                };
+                let result = canon_f64(result);
+                let invalid = any_snan || (result.is_nan() && !any_nan);
+                self.set_fp_flags_f64(result, inexact, invalid);
+                self.set_f64(rd, result);
+                Ok(())
+            }
+            0x2d => {
+                // FSQRT.D (rs2 == 0, decoder-checked). Inexact iff
+                // result*result != a exactly (TwoProd).
+                let a = self.f64_of(rs1);
+                let result = canon_f64(a.sqrt());
+                // sqrt(inf) = inf is exact; only finite inputs can
+                // be inexact (result*result != a exactly, via
+                // integer mantissas — TwoProd degrades subnormally).
+                let inexact = if !a.is_finite() {
+                    false
+                } else if result == 0.0 {
+                    a != 0.0
+                } else {
+                    !exact_mul_eq(result, result, a)
+                };
+                let invalid = f64_is_signaling_nan(a) || (result.is_nan() && !a.is_nan());
+                self.set_fp_flags_f64(result, inexact, invalid);
+                self.set_f64(rd, result);
+                Ok(())
+            }
+            0x11 => {
+                // FSGNJ.D / FSGNJN.D / FSGNJX.D: pure bit
+                // manipulation, no flags, NaN payloads preserved.
+                let a = self.f64_of(rs1);
+                let b = self.f64_of(rs2);
+                let sign = match funct3 {
+                    0 => b.to_bits() >> 63,
+                    1 => !(b.to_bits() >> 63) & 1,
+                    2 => (a.to_bits() ^ b.to_bits()) >> 63,
+                    _ => return Err(self.illegal(raw)),
+                };
+                self.set_f64(
+                    rd,
+                    f64::from_bits((a.to_bits() & 0x7fff_ffff_ffff_ffff) | (sign << 63)),
+                );
+                Ok(())
+            }
+            0x15 => {
+                // FMIN.D / FMAX.D: a signaling NaN sets NV and yields
+                // the canonical NaN; a quiet NaN yields the other
+                // operand.
+                let a = self.f64_of(rs1);
+                let b = self.f64_of(rs2);
+                if f64_is_signaling_nan(a) || f64_is_signaling_nan(b) {
+                    self.set_fflags(FF_NV);
+                    self.set_f64(rd, F64_QNAN);
+                    return Ok(());
+                }
+                let r = match funct3 {
+                    0 => fmin_f64(a, b),
+                    1 => fmax_f64(a, b),
+                    _ => return Err(self.illegal(raw)),
+                };
+                self.set_f64(rd, r);
+                Ok(())
+            }
+            0x21 => {
+                // FCVT.W / FCVT.WU / FCVT.L / FCVT.LU.D (rs2 selects,
+                // funct3 is rm).
+                let a = self.f64_of(rs1);
+                let v = self.fcvt_int_f64(a, rs2, funct3)?;
+                self.set_reg(rd, v);
+                Ok(())
+            }
+            0x22 => {
+                // FCVT.S.D (decoder guarantees rs2 == 1): f64 -> f32.
+                let a = self.f64_of(rs1);
+                let rtz = self.rm_is_rtz(funct3);
+                let r = if a.is_nan() {
+                    if f64_is_signaling_nan(a) {
+                        self.set_fflags(FF_NV);
+                    }
+                    F32_QNAN
+                } else {
+                    let r = fcvt_f32_from_f64(a, rtz);
+                    // OF/UF/NX via the f32 result: reuse the f32
+                    // flag helper with the exact f64 value (hi = a).
+                    self.arith_fflags(r, a, 0.0, false);
+                    r
+                };
+                self.set_f32(rd, r);
+                Ok(())
+            }
+            0x23 => {
+                // FCVT.D.S (decoder guarantees rs2 == 0): f32 -> f64,
+                // always exact; a NaN canonicalizes (sNaN sets NV).
+                let a = self.f32_of(rs1);
+                if a.is_nan() {
+                    if f32_is_signaling_nan(a) {
+                        self.set_fflags(FF_NV);
+                    }
+                    self.set_f64(rd, F64_QNAN);
+                } else {
+                    self.set_f64(rd, a as f64);
+                }
+                Ok(())
+            }
+            0x51 => {
+                // FLE.D / FLT.D / FEQ.D: NaN compares false; a
+                // signaling NaN sets NV.
+                let a = self.f64_of(rs1);
+                let b = self.f64_of(rs2);
+                if f64_is_signaling_nan(a) || f64_is_signaling_nan(b) {
+                    self.set_fflags(FF_NV);
+                }
+                let r = match funct3 {
+                    0 => (a <= b) as u64,
+                    1 => (a < b) as u64,
+                    2 => (a == b) as u64,
+                    _ => return Err(self.illegal(raw)),
+                };
+                self.set_reg(rd, r);
+                Ok(())
+            }
+            0x61 => {
+                // FCVT.D.W / FCVT.D.WU / FCVT.D.L / FCVT.D.LU (rs2
+                // selects, funct3 is rm).
+                let x = self.reg(rs1);
+                let rtz = self.rm_is_rtz(funct3);
+                let (r, inexact) = match rs2 {
+                    0 => {
+                        let v = x as i32 as i64;
+                        (v as f64, false) // i32 is always exact in f64
+                    }
+                    1 => {
+                        let v = x as u32 as u64;
+                        (v as f64, false) // u32 is always exact in f64
+                    }
+                    2 => fcvt_f64_from_i64(x as i64, rtz),
+                    3 => fcvt_f64_from_u64(x, rtz),
+                    _ => return Err(self.illegal(raw)),
+                };
+                if inexact {
+                    self.set_fflags(FF_NX);
+                }
+                self.set_f64(rd, r);
+                Ok(())
+            }
+            0x71 => {
+                // FMV.X.D (rs2 0) / FCLASS.D (rs2 1). No flags.
+                // FMV.X.D moves the full 64 bits (no sign extension).
+                match rs2 {
+                    0 => {
+                        self.set_reg(rd, self.fregs[rs1]);
+                    }
+                    1 => {
+                        self.set_reg(rd, fclass_f64(self.f64_of(rs1)));
+                    }
+                    _ => return Err(self.illegal(raw)),
+                }
+                Ok(())
+            }
+            _ => Err(self.illegal(raw)),
+        }
+    }
+
+    /// fflags for an f64 arithmetic result, given whether the exact
+    /// value differs from `result` (`inexact`) and whether the
+    /// operation was invalid (`invalid`: signaling-NaN input, or a
+    /// NaN result from non-NaN inputs). OF is set when a finite exact
+    /// value overflows to infinity (so `inexact` is true there);
+    /// UF when an inexact result is zero or subnormal.
+    fn set_fp_flags_f64(&mut self, result: f64, inexact: bool, invalid: bool) {
+        let mut flags = 0u64;
+        if invalid {
+            flags |= FF_NV;
+        }
+        if !result.is_nan() {
+            if result.is_infinite() {
+                if inexact {
+                    flags |= FF_OF | FF_NX;
+                }
+            } else if inexact {
+                flags |= FF_NX;
+                if result == 0.0 || result.abs() < f64::MIN_POSITIVE {
+                    flags |= FF_UF;
+                }
+            }
+        }
+        if flags != 0 {
+            self.set_fflags(flags);
+        }
+    }
+
+    /// Float-to-int conversion (FCVT.W/WU/L/LU.D): NaN and overflow
+    /// saturate to the target max/min with NV set; otherwise the value
+    /// is rounded per `rm` (RNE, or RTZ when `rm` is 1 / DYN-to-1)
+    /// and NX is set if rounding changed it. Mirrors
+    /// [`Self::fcvt_int_f32`] with f64 bounds.
+    fn fcvt_int_f64(&mut self, a: f64, rs2: usize, rm: u32) -> Result<u64, Trap> {
+        if a.is_nan() {
+            self.set_fflags(FF_NV);
+            return Ok(match rs2 {
+                0 => crate::decode::sext32(i32::MAX as u32),
+                1 => crate::decode::sext32(u32::MAX),
+                2 => i64::MAX as u64,
+                3 => u64::MAX,
+                _ => unreachable!("decoder validates FCVT.W/WU/L/LU.D rs2"),
+            });
+        }
+        let rtz = self.rm_is_rtz(rm);
+        let rounded = if rtz { a.trunc() } else { a.round_ties_even() };
+        let r = rounded;
+        let (value, overflow) = match rs2 {
+            0 => {
+                if r >= 2_147_483_648.0 {
+                    (crate::decode::sext32(i32::MAX as u32), true)
+                } else if r < -2_147_483_648.0 {
+                    (crate::decode::sext32(i32::MIN as u32), true)
+                } else {
+                    (crate::decode::sext32(r as i32 as u32), false)
+                }
+            }
+            1 => {
+                if r < 0.0 || r >= 4_294_967_296.0 {
+                    (crate::decode::sext32(u32::MAX), true)
+                } else {
+                    (crate::decode::sext32(r as u32), false)
+                }
+            }
+            2 => {
+                if r >= 9_223_372_036_854_775_808.0 {
+                    (i64::MAX as u64, true)
+                } else if r < -9_223_372_036_854_775_808.0 {
+                    (i64::MIN as u64, true)
+                } else {
+                    (r as i64 as u64, false)
+                }
+            }
+            3 => {
+                if r < 0.0 || r >= 18_446_744_073_709_551_616.0 {
+                    (u64::MAX, true)
+                } else {
+                    (r as u64, false)
+                }
+            }
+            _ => unreachable!("decoder validates FCVT.W/WU/L/LU.D rs2"),
+        };
+        if overflow {
+            self.set_fflags(FF_NV);
+        } else if r != a {
+            self.set_fflags(FF_NX);
+        }
+        Ok(value)
     }
 
     /// Float-to-int conversion (FCVT.W/WU/L/LU.S): NaN and overflow
@@ -1228,6 +1625,232 @@ fn fclass_f32(a: f32) -> u64 {
     }
 }
 
+// ------------------------------------------------------------------
+// D extension (double-precision) helpers. Mirror the f32 helpers
+// above, on f64 with raw-bit storage (no NaN-boxing for doubles).
+// ------------------------------------------------------------------
+
+/// Canonical quiet NaN for f64 arithmetic results.
+const F64_QNAN: f64 = f64::from_bits(0x7ff8_0000_0000_0000);
+
+/// True for a signaling NaN: exponent all 1s, nonzero mantissa, quiet
+/// bit (bit 51) clear.
+fn f64_is_signaling_nan(v: f64) -> bool {
+    let bits = v.to_bits();
+    let exp = (bits >> 52) & 0x7ff;
+    let mant = bits & 0xf_ffff_ffff_ffff;
+    exp == 0x7ff && mant != 0 && mant & (1 << 51) == 0
+}
+
+/// Canonicalize any NaN to the canonical quiet NaN; other values pass
+/// through unchanged (including -0.0 and infinities).
+fn canon_f64(v: f64) -> f64 {
+    if v.is_nan() {
+        F64_QNAN
+    } else {
+        v
+    }
+}
+
+/// Split an f64 into (integer mantissa, exponent) with
+/// value == mant * 2^exp, mant holding the implicit bit for normals
+/// (53 bits) and the raw subnormal mantissa otherwise.
+fn f64_parts(v: f64) -> (u64, i32) {
+    let bits = v.to_bits();
+    let exp = ((bits >> 52) & 0x7ff) as i32;
+    let mant = bits & 0xf_ffff_ffff_ffff;
+    if exp == 0 {
+        (mant, -1074)
+    } else {
+        (mant | (1 << 52), exp - 1023 - 52)
+    }
+}
+
+/// True iff `a * b == t` exactly, for finite nonzero `a`, `b` and
+/// finite nonzero `t`. The 106-bit integer mantissa product is exact,
+/// unlike Dekker TwoProd, whose intermediates round for subnormal
+/// operands; normalizing both sides to 53-bit mantissas makes the
+/// comparison exact.
+fn exact_mul_eq(a: f64, b: f64, t: f64) -> bool {
+    let (ma, ea) = f64_parts(a);
+    let (mb, eb) = f64_parts(b);
+    let (mt, et) = f64_parts(t);
+    let (mut m, mut e) = (ma as u128 * mb as u128, ea + eb);
+    // Normalize the product to a 53-bit mantissa; any nonzero dropped
+    // bit means it is not exactly representable — hence != t.
+    let bl = 128 - m.leading_zeros();
+    if bl > 53 {
+        let s = bl - 53;
+        if m & ((1u128 << s) - 1) != 0 {
+            return false;
+        }
+        m >>= s;
+        e += s as i32;
+    } else {
+        let s = 53 - bl;
+        m <<= s;
+        e -= s as i32;
+    }
+    // Normalize t to a 53-bit mantissa the same way (subnormals shift
+    // left; no bits are ever dropped — t is an f64).
+    let blt = 64 - mt.leading_zeros();
+    let (mut mt2, mut et2) = (mt as u128, et);
+    if blt < 53 {
+        let s = 53 - blt;
+        mt2 <<= s;
+        et2 -= s as i32;
+    }
+    m == mt2 && e == et2
+}
+/// (Dekker split, constant 2^27 + 1). Exact for finite values whose
+/// magnitude is not near overflow/underflow.
+fn split_f64(a: f64) -> (f64, f64) {
+    const C: f64 = 134217729.0; // 2^27 + 1
+    let t = C * a;
+    let hi = t - (t - a);
+    (hi, a - hi)
+}
+
+/// Exact error of an f64 product (Dekker TwoProd): returns `(p, e)`
+/// with `p + e == a * b` exactly, for finite operands away from
+/// overflow/underflow. The error term is what pins NX for FMUL.D,
+/// FDIV.D (via the quotient), FSQRT.D (via the root) and FMA.D.
+fn two_prod(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b;
+    let (ah, al) = split_f64(a);
+    let (bh, bl) = split_f64(b);
+    let e = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+    (p, e)
+}
+
+/// FMIN.D with the spec's signed-zero rule (FMIN(-0, +0) = -0) and
+/// NaN rule (a NaN operand yields the other operand; both NaN yields
+/// NaN). Signaling NaNs are handled by the caller.
+fn fmin_f64(a: f64, b: f64) -> f64 {
+    if a.is_nan() {
+        return b;
+    }
+    if b.is_nan() {
+        return a;
+    }
+    if a == b {
+        if a == 0.0 && (a.is_sign_negative() || b.is_sign_negative()) {
+            -0.0
+        } else {
+            a
+        }
+    } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+/// FMAX.D with the spec's signed-zero rule (FMAX(-0, +0) = +0) and
+/// NaN rule (a NaN operand yields the other operand; both NaN yields
+/// NaN).
+fn fmax_f64(a: f64, b: f64) -> f64 {
+    if a.is_nan() {
+        return b;
+    }
+    if b.is_nan() {
+        return a;
+    }
+    if a == b {
+        if a == 0.0 && (!a.is_sign_negative() || !b.is_sign_negative()) {
+            0.0
+        } else {
+            a
+        }
+    } else if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+/// Convert an f64 to f32: RNE by default, RTZ truncates toward zero
+/// (one ulp step when RNE rounded away from zero). Mirrors
+/// [`fcvt_f32_from_int`]; NaN/infinite inputs are handled by the
+/// caller.
+fn fcvt_f32_from_f64(exact: f64, rtz: bool) -> f32 {
+    let r = exact as f32;
+    if !rtz {
+        return r;
+    }
+    if (r as f64) > exact {
+        r.next_down()
+    } else if (r as f64) < exact {
+        r.next_up()
+    } else {
+        r
+    }
+}
+
+/// Convert an i64 to f64, returning `(value, inexact)`. Exactness is
+/// checked on the integer value: the f64 result is an integer-valued
+/// float, so truncating it back must reproduce the input. RTZ
+/// truncates toward zero (one ulp step when RNE rounded away).
+fn fcvt_f64_from_i64(x: i64, rtz: bool) -> (f64, bool) {
+    let r = x as f64;
+    let inexact = (r as i128) != (x as i128);
+    if !rtz || !inexact {
+        return (r, inexact);
+    }
+    if (r as i128) > (x as i128) {
+        (r.next_down(), true)
+    } else {
+        (r.next_up(), true)
+    }
+}
+
+/// Convert a u64 to f64, returning `(value, inexact)`. Same integer
+/// exactness check as [`fcvt_f64_from_i64`]; a result of 2^64 (from
+/// rounding u64::MAX up) truncates back to 2^64, which is != x, so
+/// it still reports inexact.
+fn fcvt_f64_from_u64(x: u64, rtz: bool) -> (f64, bool) {
+    let r = x as f64;
+    let inexact = (r as u128) != (x as u128);
+    if !rtz || !inexact {
+        return (r, inexact);
+    }
+    if (r as u128) > (x as u128) {
+        (r.next_down(), true)
+    } else {
+        (r.next_up(), true)
+    }
+}
+
+/// FCLASS.D bit mask, ported from the proven core: bit 0 -inf, 1
+/// -normal, 2 -subnormal, 3 -0, 4 +0, 5 +subnormal, 6 +normal,
+/// 7 +inf, 8 signaling NaN, 9 quiet NaN.
+fn fclass_f64(a: f64) -> u64 {
+    let bits = a.to_bits();
+    let sign = bits >> 63;
+    let exp = (bits >> 52) & 0x7ff;
+    let mant = bits & 0xf_ffff_ffff_ffff;
+    if exp == 0x7ff {
+        if mant == 0 {
+            return if sign == 1 { 1 } else { 1 << 7 };
+        }
+        if mant & (1 << 51) != 0 {
+            return 1 << 9;
+        }
+        return 1 << 8;
+    }
+    if exp == 0 {
+        if mant == 0 {
+            return if sign == 1 { 1 << 3 } else { 1 << 4 };
+        }
+        return if sign == 1 { 1 << 2 } else { 1 << 5 };
+    }
+    if sign == 1 {
+        1 << 1
+    } else {
+        1 << 6
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1344,6 +1967,16 @@ mod tests {
     /// FSW (opcode 0x27, funct3 2).
     fn enc_fsw(imm: i32, rs2: u32, rs1: u32) -> u32 {
         (enc_s(imm, rs2, rs1, 2) & !0x7f) | 0x27
+    }
+
+    /// FLD (opcode 0x07, funct3 3).
+    fn enc_fld(imm: i32, rs1: u32, rd: u32) -> u32 {
+        enc_i(imm, rs1, 3, rd, 0x07)
+    }
+
+    /// FSD (opcode 0x27, funct3 3).
+    fn enc_fsd(imm: i32, rs2: u32, rs1: u32) -> u32 {
+        (enc_s(imm, rs2, rs1, 3) & !0x7f) | 0x27
     }
 
     /// fflags (low 5 bits of fcsr) for assertions.
@@ -1726,20 +2359,22 @@ mod tests {
 
     #[test]
     fn illegal_instruction_traps() {
-        // fld x1, 0(x2) (D extension, Round 4b)
-        let fld = enc_i(0, 2, 3, 1, 0x07);
-        let mut cpu = cpu_with(&[fld]);
+        // fmv.d.x f1, x2 (funct7 0x79) does not exist — permanently
+        // illegal. (FLD used to be the example here; D landed in
+        // Round 4b.)
+        let fmvdx = enc_fp(0x79, 0, 2, 0, 1);
+        let mut cpu = cpu_with(&[fmvdx]);
         assert_eq!(
             cpu.step(),
-            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, fld as u64))
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, fmvdx as u64))
         );
         // pc stays at the faulting instruction
         assert_eq!(cpu.pc, 0x1000);
         // run() stops on the trap
-        let mut cpu = cpu_with(&[fld]);
+        let mut cpu = cpu_with(&[fmvdx]);
         assert_eq!(
             cpu.run(10),
-            RunOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, fld as u64))
+            RunOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, fmvdx as u64))
         );
     }
 
@@ -2459,13 +3094,15 @@ mod tests {
 
     #[test]
     fn compressed_illegal_traps_with_halfword_tval() {
-        // c.fld (0x2000) is D — Round 4b, so it traps as illegal with
-        // the halfword (not an expanded word) as tval.
-        let bytes = halves_to_bytes(&[0x2000]);
+        // c.fldsp with rd==0 (0x2002) is reserved, so it traps as
+        // illegal with the halfword (not an expanded word) as tval.
+        // (c.fld 0x2000 used to be the example here; D landed in
+        // Round 4b.)
+        let bytes = halves_to_bytes(&[0x2002]);
         let mut cpu = cpu_with_bytes(&bytes);
         assert_eq!(
             cpu.step(),
-            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, 0x2000))
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, 0x2002))
         );
         assert_eq!(cpu.pc, 0x1000);
         // All-zero halfword: permanently reserved.
@@ -2507,12 +3144,11 @@ mod tests {
     fn misa_reports_mac() {
         let cpu = cpu_with(&[]);
         let misa = cpu.csrs.raw(CSR_MISA);
-        // MXL=2 (64-bit) and A/C/F/I/M/S/U bits set; D not yet.
+        // MXL=2 (64-bit) and A/C/D/F/I/M/S/U bits set.
         assert_eq!(misa >> 62, 2);
-        for bit in [0, 2, 5, 8, 12, 18, 20] {
+        for bit in [0, 2, 3, 5, 8, 12, 18, 20] {
             assert_ne!(misa & (1 << bit), 0, "misa bit {bit} should be set");
         }
-        assert_eq!(misa & (1 << 3), 0, "misa bit 3 (D) should be clear");
     }
 
     // ------------------------------------------------------------------
@@ -2944,29 +3580,560 @@ mod tests {
     }
 
     #[test]
-    fn f_d_forms_still_trap() {
-        // FADD.D, FMADD.D, FCVT.S.D all trap as illegal.
-        let mut cpu = cpu_with(&[enc_fp(0x01, 3, 2, 0, 1)]);
+    fn fmvdx_still_traps() {
+        // FMV.D.X (funct7 0x79) does not exist — still illegal.
+        let mut cpu = cpu_with(&[enc_fp(0x79, 0, 2, 0, 1)]);
         assert_eq!(
             cpu.step(),
             StepOutcome::Trapped(Trap::new(
                 TrapKind::IllegalInstruction,
-                enc_fp(0x01, 3, 2, 0, 1) as u64
+                enc_fp(0x79, 0, 2, 0, 1) as u64
             ))
         );
-        let fmadd_d = enc_fma(0x43, 4, 3, 2, 0, 1) | (1 << 25); // fmt=1
-        let mut cpu = cpu_with(&[fmadd_d]);
+    }
+
+    // ------------------------------------------------------------------
+    // Round 4b: D extension
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn d_arith_basic() {
+        let code = [
+            enc_fp(0x01, 2, 1, 0, 3), // fadd.d f3, f1, f2
+            enc_fp(0x05, 1, 2, 0, 4), // fsub.d f4, f2, f1
+            enc_fp(0x09, 2, 1, 0, 5), // fmul.d f5, f1, f2
+            enc_fp(0x0d, 1, 2, 0, 6), // fdiv.d f6, f2, f1
+            enc_fp(0x2d, 0, 2, 0, 7), // fsqrt.d f7, f2
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.set_f64(1, 1.5);
+        cpu.set_f64(2, 2.25);
+        assert_eq!(cpu.run(5), RunOutcome::Completed);
+        assert_eq!(cpu.f64_of(3), 3.75);
+        assert_eq!(cpu.f64_of(4), 0.75);
+        assert_eq!(cpu.f64_of(5), 3.375);
+        assert_eq!(cpu.f64_of(6), 1.5);
+        assert_eq!(cpu.f64_of(7), 1.5);
+        assert_eq!(fflags(&cpu), 0);
+        // Doubles are stored raw, not NaN-boxed.
+        assert_eq!(cpu.fregs[3], 3.75f64.to_bits());
+    }
+
+    #[test]
+    fn d_arith_specials_and_fflags() {
+        // (-0) + (-0) = -0; (+0) + (-0) = +0 (RNE).
+        let mut cpu = cpu_with(&[enc_fp(0x01, 2, 1, 0, 3)]);
+        cpu.set_f64(1, -0.0);
+        cpu.set_f64(2, -0.0);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert!(cpu.f64_of(3).is_sign_negative() && cpu.f64_of(3) == 0.0);
+        let mut cpu = cpu_with(&[enc_fp(0x01, 2, 1, 0, 3)]);
+        cpu.set_f64(1, 0.0);
+        cpu.set_f64(2, -0.0);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert!(!cpu.f64_of(3).is_sign_negative() && cpu.f64_of(3) == 0.0);
+        // inf - inf = canonical NaN + NV.
+        let mut cpu = cpu_with(&[enc_fp(0x05, 2, 1, 0, 3)]);
+        cpu.set_f64(1, f64::INFINITY);
+        cpu.set_f64(2, f64::INFINITY);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f64_of(3).to_bits(), 0x7ff8_0000_0000_0000);
+        assert_eq!(fflags(&cpu), 0x10);
+        // 1 / 0 = +inf + DZ; 0 / 0 = NaN + NV; sqrt(-1) = NaN + NV.
+        let mut cpu = cpu_with(&[enc_fp(0x0d, 2, 1, 0, 3)]);
+        cpu.set_f64(1, 1.0);
+        cpu.set_f64(2, 0.0);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f64_of(3), f64::INFINITY);
+        assert_eq!(fflags(&cpu), 0x08);
+        let mut cpu = cpu_with(&[enc_fp(0x0d, 2, 1, 0, 3)]);
+        cpu.set_f64(1, 0.0);
+        cpu.set_f64(2, 0.0);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert!(cpu.f64_of(3).is_nan());
+        assert_eq!(fflags(&cpu), 0x10);
+        let mut cpu = cpu_with(&[enc_fp(0x2d, 0, 1, 0, 3)]);
+        cpu.set_f64(1, -1.0);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f64_of(3).to_bits(), 0x7ff8_0000_0000_0000);
+        assert_eq!(fflags(&cpu), 0x10);
+        // inf * 0 = NaN + NV; signaling NaN -> canonical NaN + NV;
+        // quiet NaN -> canonical NaN, no flag.
+        let mut cpu = cpu_with(&[enc_fp(0x09, 2, 1, 0, 3)]);
+        cpu.set_f64(1, f64::INFINITY);
+        cpu.set_f64(2, 0.0);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f64_of(3).to_bits(), 0x7ff8_0000_0000_0000);
+        assert_eq!(fflags(&cpu), 0x10);
+        let mut cpu = cpu_with(&[enc_fp(0x01, 2, 1, 0, 3)]);
+        cpu.set_f64(1, f64::from_bits(0x7ff0_0000_0000_0001)); // signaling NaN
+        cpu.set_f64(2, 1.0);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f64_of(3).to_bits(), 0x7ff8_0000_0000_0000);
+        assert_eq!(fflags(&cpu), 0x10);
+        let mut cpu = cpu_with(&[enc_fp(0x01, 2, 1, 0, 3)]);
+        cpu.set_f64(1, f64::from_bits(0x7ff8_0000_0000_0001)); // quiet NaN, payload 1
+        cpu.set_f64(2, 1.0);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f64_of(3).to_bits(), 0x7ff8_0000_0000_0000);
+        assert_eq!(fflags(&cpu), 0);
+        // inf + 1 is exact (no OF/NX); inf * 2 is exact too.
+        let mut cpu = cpu_with(&[enc_fp(0x01, 2, 1, 0, 3)]);
+        cpu.set_f64(1, f64::INFINITY);
+        cpu.set_f64(2, 1.0);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f64_of(3), f64::INFINITY);
+        assert_eq!(fflags(&cpu), 0);
+        // 1e308 * 1e308 overflows to +inf: OF + NX.
+        let mut cpu = cpu_with(&[enc_fp(0x09, 2, 1, 0, 3)]);
+        cpu.set_f64(1, 1e308);
+        cpu.set_f64(2, 1e308);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f64_of(3), f64::INFINITY);
+        assert_eq!(fflags(&cpu), 0x04 | 0x01);
+        // 2^-1074 * 0.5 = 2^-1075 underflows to +0: UF + NX.
+        let mut cpu = cpu_with(&[enc_fp(0x09, 2, 1, 0, 3)]);
+        cpu.set_f64(1, f64::from_bits(0x0000_0000_0000_0001));
+        cpu.set_f64(2, 0.5);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f64_of(3).to_bits(), 0);
+        assert_eq!(fflags(&cpu), 0x02 | 0x01);
+        // 1 / 3 is inexact: NX only. 1 / 2 is exact: no flag.
+        let mut cpu = cpu_with(&[enc_fp(0x0d, 2, 1, 0, 3)]);
+        cpu.set_f64(1, 1.0);
+        cpu.set_f64(2, 3.0);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f64_of(3), 1.0f64 / 3.0);
+        assert_eq!(fflags(&cpu), 0x01);
+        let mut cpu = cpu_with(&[enc_fp(0x0d, 2, 1, 0, 3)]);
+        cpu.set_f64(1, 1.0);
+        cpu.set_f64(2, 2.0);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(fflags(&cpu), 0);
+        // sqrt(2) is inexact (NX); sqrt(4) is exact.
+        let mut cpu = cpu_with(&[enc_fp(0x2d, 0, 1, 0, 3)]);
+        cpu.set_f64(1, 2.0);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f64_of(3), 2.0f64.sqrt());
+        assert_eq!(fflags(&cpu), 0x01);
+        let mut cpu = cpu_with(&[enc_fp(0x2d, 0, 1, 0, 3)]);
+        cpu.set_f64(1, 4.0);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(fflags(&cpu), 0);
+        // 1 + 2^-53 is inexact (NX); 1 + 2^-52 is exact.
+        let mut cpu = cpu_with(&[enc_fp(0x01, 2, 1, 0, 3)]);
+        cpu.set_f64(1, 1.0);
+        cpu.set_f64(2, 2.0f64.powi(-53));
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f64_of(3), 1.0);
+        assert_eq!(fflags(&cpu), 0x01);
+        let mut cpu = cpu_with(&[enc_fp(0x01, 2, 1, 0, 3)]);
+        cpu.set_f64(1, 1.0);
+        cpu.set_f64(2, 2.0f64.powi(-52));
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(fflags(&cpu), 0);
+    }
+
+    #[test]
+    fn fmad_single_rounding() {
+        // a=1.6875, b=1+2^-49 (bits 0x3ff0000000000008), c=-2^-52:
+        // a*b is exactly at an f64 midpoint (13.5 ulps above 1.6875),
+        // so single rounding of (a*b+c) goes DOWN to ...0c while
+        // double rounding (round a*b first, then add c) goes UP to
+        // ...0d. (Values checked against exact Fraction arithmetic.)
+        let code = [
+            enc_fma(0x43, 3, 2, 1, 0, 4) | (1 << 25), // fmadd.d f4, f1, f2, f3
+            enc_fma(0x47, 3, 2, 1, 0, 5) | (1 << 25), // fmsub.d f5, f1, f2, f3
+            enc_fma(0x4b, 3, 2, 1, 0, 6) | (1 << 25), // fnmsub.d f6, f1, f2, f3
+            enc_fma(0x4f, 3, 2, 1, 0, 7) | (1 << 25), // fnmadd.d f7, f1, f2, f3
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.set_f64(1, 1.6875);
+        cpu.set_f64(2, f64::from_bits(0x3ff0_0000_0000_0008));
+        cpu.set_f64(3, -2.0f64.powi(-52));
+        assert_eq!(cpu.run(4), RunOutcome::Completed);
+        assert_eq!(cpu.f64_of(4).to_bits(), 0x3ffb_0000_0000_000c); // single rounding
+        assert_eq!(cpu.f64_of(5).to_bits(), 0x3ffb_0000_0000_000e); // midpoint+1ulp -> even 14
+        assert_eq!(cpu.f64_of(6).to_bits(), 0xbffb_0000_0000_000e); // -(a*b)+c
+        assert_eq!(cpu.f64_of(7).to_bits(), 0xbffb_0000_0000_000c); // -(a*b)-c
+                                                                    // The double-rounded value really does differ from fmadd's:
+                                                                    // round a*b first, then add c and round again.
+        let ab = 1.6875f64 * f64::from_bits(0x3ff0_0000_0000_0008);
+        let dbl = (ab + -2.0f64.powi(-52)).to_bits();
+        assert_eq!(dbl, 0x3ffb_0000_0000_000d);
+        assert_ne!(cpu.f64_of(4).to_bits(), dbl);
+        // Every result here is inexact, so NX is set.
+        assert_eq!(fflags(&cpu), 0x01);
+    }
+
+    #[test]
+    fn d_conversions_int() {
+        // FCVT.W.D, RNE ties-to-even: 2.5 -> 2, 3.5 -> 4, -2.5 -> -2.
+        let code = [
+            enc_fp(0x21, 0, 1, 0, 3), // fcvt.w.d x3, f1 (rm=RNE)
+            enc_fp(0x21, 0, 1, 1, 4), // fcvt.w.d x4, f1 (rm=RTZ)
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.set_f64(1, 2.5);
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        assert_eq!(cpu.reg(3), 2);
+        assert_eq!(cpu.reg(4), 2);
+        assert_eq!(fflags(&cpu), 0x01); // 2.5 -> 2 is inexact (NX)
+        let mut cpu = cpu_with(&code);
+        cpu.set_f64(1, 3.5);
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        assert_eq!(cpu.reg(3), 4);
+        assert_eq!(cpu.reg(4), 3);
+        // 2.9: RNE -> 3, RTZ -> 2.
+        let mut cpu = cpu_with(&code);
+        cpu.set_f64(1, 2.9);
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        assert_eq!(cpu.reg(3), 3);
+        assert_eq!(cpu.reg(4), 2);
+        // Overflow / NaN saturate with NV: 1e30 -> i32::MAX, NaN -> i32::MAX.
+        let mut cpu = cpu_with(&[enc_fp(0x21, 0, 1, 0, 3)]);
+        cpu.set_f64(1, 1e30);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(3), i32::MAX as i64 as u64);
+        assert_eq!(fflags(&cpu), 0x10);
+        let mut cpu = cpu_with(&[enc_fp(0x21, 0, 1, 0, 3)]);
+        cpu.set_f64(1, f64::NAN);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(3), i32::MAX as i64 as u64);
+        assert_eq!(fflags(&cpu), 0x10);
+        // FCVT.WU.D -1.0 -> u32::MAX (sign-extended) + NV.
+        let mut cpu = cpu_with(&[enc_fp(0x21, 1, 1, 0, 3)]);
+        cpu.set_f64(1, -1.0);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(3), u64::MAX);
+        assert_eq!(fflags(&cpu), 0x10);
+        // FCVT.L.D 2^62 exact; FCVT.LU.D 1e30 -> u64::MAX + NV.
+        let mut cpu = cpu_with(&[enc_fp(0x21, 2, 1, 0, 3)]);
+        cpu.set_f64(1, 4611686018427387904.0); // 2^62
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(3), 1 << 62);
+        assert_eq!(fflags(&cpu), 0);
+        let mut cpu = cpu_with(&[enc_fp(0x21, 3, 1, 0, 3)]);
+        cpu.set_f64(1, 1e30);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(3), u64::MAX);
+        assert_eq!(fflags(&cpu), 0x10);
+        // Int -> double: 2^53+3 -> 2^53+4 + NX (RNE, tie to even);
+        // RTZ -> 2^53+2 + NX.
+        let code = [
+            enc_fp(0x61, 2, 1, 0, 3), // fcvt.d.l f3, x1 (RNE)
+            enc_fp(0x61, 2, 1, 1, 4), // fcvt.d.l f4, x1 (RTZ)
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.set_reg(1, (1u64 << 53) + 3);
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        assert_eq!(cpu.f64_of(3), 9007199254740996.0); // 2^53+4
+        assert_eq!(cpu.f64_of(4), 9007199254740994.0); // 2^53+2
+        assert_eq!(fflags(&cpu), 0x01);
+        // u64::MAX -> 2^64 + NX (RNE); RTZ -> 2^64-2^11 + NX.
+        let code = [
+            enc_fp(0x61, 3, 1, 0, 3), // fcvt.d.lu f3, x1 (RNE)
+            enc_fp(0x61, 3, 1, 1, 4), // fcvt.d.lu f4, x1 (RTZ)
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.set_reg(1, u64::MAX);
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        assert_eq!(cpu.f64_of(3), 18446744073709551616.0); // 2^64
+        assert_eq!(cpu.f64_of(4), 18446744073709549568.0); // 2^64-2^11
+        assert_eq!(fflags(&cpu), 0x01);
+        // i32/u32 sources are always exact: -1 -> -1.0, no flag.
+        let mut cpu = cpu_with(&[enc_fp(0x61, 0, 1, 0, 3)]);
+        cpu.set_reg(1, (-1i64) as u64);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f64_of(3), -1.0);
+        assert_eq!(fflags(&cpu), 0);
+    }
+
+    #[test]
+    fn d_conversions_float() {
+        // FCVT.S.D: 1.5 exact; 1.0/3.0 rounds to f32 + NX; 1e300
+        // overflows f32 -> +inf + OF + NX; sNaN -> canonical NaN + NV.
+        let mut cpu = cpu_with(&[enc_fp(0x22, 1, 1, 0, 3)]);
+        cpu.set_f64(1, 1.5);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f32_of(3), 1.5);
+        assert_eq!(fflags(&cpu), 0);
+        let mut cpu = cpu_with(&[enc_fp(0x22, 1, 1, 0, 3)]);
+        cpu.set_f64(1, 1.0 / 3.0);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f32_of(3), (1.0f64 / 3.0) as f32);
+        assert_eq!(fflags(&cpu), 0x01);
+        let mut cpu = cpu_with(&[enc_fp(0x22, 1, 1, 0, 3)]);
+        cpu.set_f64(1, 1e300);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f32_of(3), f32::INFINITY);
+        assert_eq!(fflags(&cpu), 0x04 | 0x01);
+        let mut cpu = cpu_with(&[enc_fp(0x22, 1, 1, 0, 3)]);
+        cpu.set_f64(1, f64::from_bits(0x7ff0_0000_0000_0001)); // sNaN
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f32_of(3).to_bits(), 0x7fc0_0000);
+        assert_eq!(fflags(&cpu), 0x10);
+        // FCVT.S.D with rm=RTZ truncates: 1.0 + 2^-24 + 2^-40 is just
+        // above the f32 midpoint, so RNE gives 1+2^-23 but RTZ gives
+        // 1.0.
+        let mut cpu = cpu_with(&[enc_fp(0x22, 1, 1, 1, 3)]);
+        cpu.set_f64(1, 1.0 + 2.0f64.powi(-24) + 2.0f64.powi(-40));
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f32_of(3).to_bits(), 0x3f80_0000); // 1.0, truncated
+        assert_eq!(fflags(&cpu), 0x01);
+        // FCVT.D.S: exact widening, incl. -0 and subnormals; a quiet
+        // NaN canonicalizes to the f64 canonical NaN, sNaN adds NV.
+        let mut cpu = cpu_with(&[enc_fp(0x23, 0, 1, 0, 3)]);
+        cpu.set_f32(1, -0.0);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f64_of(3).to_bits(), 0x8000_0000_0000_0000);
+        assert_eq!(fflags(&cpu), 0);
+        let mut cpu = cpu_with(&[enc_fp(0x23, 0, 1, 0, 3)]);
+        cpu.set_f32(1, f32::from_bits(0x0000_0001)); // smallest subnormal
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f64_of(3), f32::from_bits(0x0000_0001) as f64);
+        assert_eq!(fflags(&cpu), 0);
+        let mut cpu = cpu_with(&[enc_fp(0x23, 0, 1, 0, 3)]);
+        cpu.set_f32(1, f32::from_bits(0x7fc0_0001)); // qNaN, payload 1
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f64_of(3).to_bits(), 0x7ff8_0000_0000_0000);
+        assert_eq!(fflags(&cpu), 0);
+        let mut cpu = cpu_with(&[enc_fp(0x23, 0, 1, 0, 3)]);
+        cpu.set_f32(1, f32::from_bits(0x7f80_0001)); // sNaN
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f64_of(3).to_bits(), 0x7ff8_0000_0000_0000);
+        assert_eq!(fflags(&cpu), 0x10);
+        // D -> S -> D round-trip preserves the value when it fits.
+        let code = [
+            enc_fp(0x22, 1, 1, 0, 3), // fcvt.s.d f3, f1
+            enc_fp(0x23, 0, 3, 0, 4), // fcvt.d.s f4, f3
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.set_f64(1, 3.25);
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        assert_eq!(cpu.f64_of(4), 3.25);
+    }
+
+    #[test]
+    fn d_comparisons_and_fclass() {
+        let code = [
+            enc_fp(0x51, 2, 1, 2, 3), // feq.d x3, f1, f2
+            enc_fp(0x51, 2, 1, 1, 4), // flt.d x4, f1, f2
+            enc_fp(0x51, 2, 1, 0, 5), // fle.d x5, f1, f2
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.set_f64(1, 1.5);
+        cpu.set_f64(2, 1.5);
+        assert_eq!(cpu.run(3), RunOutcome::Completed);
+        assert_eq!((cpu.reg(3), cpu.reg(4), cpu.reg(5)), (1, 0, 1));
+        let mut cpu = cpu_with(&code);
+        cpu.set_f64(1, 1.5);
+        cpu.set_f64(2, 2.25);
+        assert_eq!(cpu.run(3), RunOutcome::Completed);
+        assert_eq!((cpu.reg(3), cpu.reg(4), cpu.reg(5)), (0, 1, 1));
+        // NaN compares false, no flag; signaling NaN compares false + NV.
+        let mut cpu = cpu_with(&code);
+        cpu.set_f64(1, f64::NAN);
+        cpu.set_f64(2, 1.0);
+        assert_eq!(cpu.run(3), RunOutcome::Completed);
+        assert_eq!((cpu.reg(3), cpu.reg(4), cpu.reg(5)), (0, 0, 0));
+        assert_eq!(fflags(&cpu), 0);
+        let mut cpu = cpu_with(&code);
+        cpu.set_f64(1, f64::from_bits(0x7ff0_0000_0000_0001)); // sNaN
+        cpu.set_f64(2, 1.0);
+        assert_eq!(cpu.run(3), RunOutcome::Completed);
+        assert_eq!((cpu.reg(3), cpu.reg(4), cpu.reg(5)), (0, 0, 0));
+        assert_eq!(fflags(&cpu), 0x10);
+        // FCLASS.D across all ten classes.
+        let cases: [(u64, u64); 10] = [
+            (0xfff0_0000_0000_0000, 1),      // -inf
+            (0xbff0_0000_0000_0000, 1 << 1), // -normal
+            (0x8000_0000_0000_0001, 1 << 2), // -subnormal
+            (0x8000_0000_0000_0000, 1 << 3), // -0
+            (0x0000_0000_0000_0000, 1 << 4), // +0
+            (0x0000_0000_0000_0001, 1 << 5), // +subnormal
+            (0x3ff0_0000_0000_0000, 1 << 6), // +normal
+            (0x7ff0_0000_0000_0000, 1 << 7), // +inf
+            (0x7ff0_0000_0000_0001, 1 << 8), // signaling NaN
+            (0x7ff8_0000_0000_0000, 1 << 9), // quiet NaN
+        ];
+        for (bits, want) in cases {
+            let mut cpu = cpu_with(&[enc_fp(0x71, 1, 1, 0, 3)]);
+            cpu.set_f64(1, f64::from_bits(bits));
+            assert_eq!(cpu.step(), StepOutcome::Ran);
+            assert_eq!(cpu.reg(3), want, "fclass.d of {bits:#x}");
+        }
+    }
+
+    #[test]
+    fn d_sign_injection_min_max() {
+        // FSGNJ.D takes f2's sign, FSGNJN.D its opposite, FSGNJX.D
+        // the xor.
+        let code = [
+            enc_fp(0x11, 2, 1, 0, 3), // fsgnj.d f3, f1, f2
+            enc_fp(0x11, 2, 1, 1, 4), // fsgnjn.d f4, f1, f2
+            enc_fp(0x11, 2, 1, 2, 5), // fsgnjx.d f5, f1, f2
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.set_f64(1, 1.5);
+        cpu.set_f64(2, -2.25);
+        assert_eq!(cpu.run(3), RunOutcome::Completed);
+        assert_eq!(cpu.f64_of(3).to_bits(), 0xbff8_0000_0000_0000); // -1.5
+        assert_eq!(cpu.f64_of(4).to_bits(), 0x3ff8_0000_0000_0000); // +1.5
+        assert_eq!(cpu.f64_of(5).to_bits(), 0xbff8_0000_0000_0000); // signs differ
+                                                                    // FSGNJ.D preserves a NaN payload (bit op, no canonicalization).
+        let mut cpu = cpu_with(&[enc_fp(0x11, 2, 1, 0, 3)]);
+        cpu.set_f64(1, f64::from_bits(0x7ff8_0000_0000_0001));
+        cpu.set_f64(2, -1.0);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.fregs[3], 0xfff8_0000_0000_0001);
+        assert_eq!(fflags(&cpu), 0);
+        // FMIN.D/FMAX.D with NaN: the non-NaN operand wins; both NaN
+        // gives the canonical NaN; sNaN gives NV + canonical NaN.
+        let code = [
+            enc_fp(0x15, 2, 1, 0, 3), // fmin.d f3, f1, f2
+            enc_fp(0x15, 2, 1, 1, 4), // fmax.d f4, f1, f2
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.set_f64(1, f64::NAN);
+        cpu.set_f64(2, 1.0);
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        assert_eq!(cpu.f64_of(3), 1.0);
+        assert_eq!(cpu.f64_of(4), 1.0);
+        assert_eq!(fflags(&cpu), 0);
+        let mut cpu = cpu_with(&code);
+        cpu.set_f64(1, f64::NAN);
+        cpu.set_f64(2, f64::NAN);
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        assert_eq!(cpu.f64_of(3).to_bits(), 0x7ff8_0000_0000_0000);
+        assert_eq!(cpu.f64_of(4).to_bits(), 0x7ff8_0000_0000_0000);
+        let mut cpu = cpu_with(&code);
+        cpu.set_f64(1, f64::from_bits(0x7ff0_0000_0000_0001)); // sNaN
+        cpu.set_f64(2, 1.0);
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        assert_eq!(cpu.f64_of(3).to_bits(), 0x7ff8_0000_0000_0000);
+        assert_eq!(cpu.f64_of(4).to_bits(), 0x7ff8_0000_0000_0000);
+        assert_eq!(fflags(&cpu), 0x10);
+        // Signed zeros: FMIN(-0, +0) = -0, FMAX(-0, +0) = +0.
+        let mut cpu = cpu_with(&code);
+        cpu.set_f64(1, -0.0);
+        cpu.set_f64(2, 0.0);
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        assert_eq!(cpu.f64_of(3).to_bits(), 0x8000_0000_0000_0000);
+        assert_eq!(cpu.f64_of(4).to_bits(), 0x0000_0000_0000_0000);
+        // Plain values.
+        let mut cpu = cpu_with(&code);
+        cpu.set_f64(1, 1.5);
+        cpu.set_f64(2, 2.25);
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        assert_eq!(cpu.f64_of(3), 1.5);
+        assert_eq!(cpu.f64_of(4), 2.25);
+    }
+
+    #[test]
+    fn d_load_store_and_fmvxd() {
+        let code = [
+            enc_u(0x2, 10, 0x37), // lui x10, 0x2 -> 0x2000
+            enc_fsd(0, 1, 10),    // fsd f1, 0(x10)
+            enc_fld(0, 10, 2),    // fld f2, 0(x10)
+            enc_fsd(8, 1, 10),    // fsd f1, 8(x10)
+            enc_fld(8, 10, 3),    // fld f3, 8(x10)
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.set_f64(1, 1.5);
+        assert_eq!(cpu.run(5), RunOutcome::Completed);
+        assert_eq!(cpu.f64_of(2), 1.5);
+        assert_eq!(cpu.f64_of(3), 1.5);
+        assert_eq!(cpu.bus.read_u64(0x2000), Ok(0x3ff8_0000_0000_0000));
+        assert_eq!(cpu.bus.read_u64(0x2008), Ok(0x3ff8_0000_0000_0000));
+        // Misaligned FLD / FSD trap with the faulting address.
+        let mut cpu = cpu_with(&[enc_u(0x2, 10, 0x37), enc_fld(4, 10, 2)]);
         assert_eq!(
-            cpu.step(),
-            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, fmadd_d as u64))
+            cpu.run(2),
+            RunOutcome::Trapped(Trap::new(TrapKind::LoadAddressMisaligned, 0x2004))
         );
-        let mut cpu = cpu_with(&[enc_fp(0x22, 1, 2, 0, 1)]);
+        let mut cpu = cpu_with(&[enc_u(0x2, 10, 0x37), enc_fsd(4, 1, 10)]);
+        cpu.set_f64(1, 1.5);
         assert_eq!(
-            cpu.step(),
-            StepOutcome::Trapped(Trap::new(
-                TrapKind::IllegalInstruction,
-                enc_fp(0x22, 1, 2, 0, 1) as u64
-            ))
+            cpu.run(2),
+            RunOutcome::Trapped(Trap::new(TrapKind::StoreAddressMisaligned, 0x2004))
         );
+        // FMV.X.D is bit-exact (full 64 bits, no sign extension):
+        // -0.0 -> 0x8000_0000_0000_0000, a NaN payload survives.
+        let mut cpu = cpu_with(&[enc_fp(0x71, 0, 1, 0, 2)]);
+        cpu.set_f64(1, -0.0);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(2), 0x8000_0000_0000_0000);
+        let mut cpu = cpu_with(&[enc_fp(0x71, 0, 1, 0, 2)]);
+        cpu.set_f64(1, f64::from_bits(0x7ff8_0000_0000_1234));
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(2), 0x7ff8_0000_0000_1234);
+        // FMV.X.D of a value whose low 32 bits have bit 31 set does
+        // NOT sign-extend (unlike FMV.X.W).
+        let mut cpu = cpu_with(&[enc_fp(0x71, 0, 1, 0, 2)]);
+        cpu.set_f64(1, f64::from_bits(0x0000_0000_8000_0000));
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(2), 0x0000_0000_8000_0000);
+    }
+
+    #[test]
+    fn d_compressed_load_store() {
+        // c.fld f8, 8(x9) is halfword 0x2480 (quadrant 0, funct3 1:
+        // rd'=0 -> f8, rs1'=1 -> f9, uimm 8); c.fsd f8, 8(x9) is
+        // 0xa480. c.fldsp f1, 16(x2) is 0x20c2 (quadrant 2, funct3 1);
+        // c.fsdsp f1, 16(x2) is 0xa806.
+        let mut cpu = cpu_with_bytes(&halves_to_bytes(&[0x2480])); // c.fld f8, 8(x9)
+        cpu.set_reg(9, 0x2000);
+        // Put a double at 0x2008 via the bus directly.
+        cpu.bus.write_u64(0x2008, 2.5f64.to_bits()).unwrap();
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f64_of(8), 2.5);
+        assert_eq!(cpu.pc, 0x1002); // 2-byte fall-through
+        let mut cpu = cpu_with_bytes(&halves_to_bytes(&[0xa480])); // c.fsd f8, 8(x9)
+        cpu.set_reg(9, 0x2000);
+        cpu.set_f64(8, 2.5);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.bus.read_u64(0x2008), Ok(2.5f64.to_bits()));
+        assert_eq!(cpu.pc, 0x1002);
+        // c.fldsp f1, 16(x2): sp = 0x2000, double at 0x2010.
+        let mut cpu = cpu_with_bytes(&halves_to_bytes(&[0x20c2])); // c.fldsp f1, 16(sp)
+        cpu.set_reg(2, 0x2000);
+        cpu.bus.write_u64(0x2010, 3.5f64.to_bits()).unwrap();
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.f64_of(1), 3.5);
+        // c.fsdsp f1, 16(x2): store f1 at sp+16.
+        let mut cpu = cpu_with_bytes(&halves_to_bytes(&[0xa806])); // c.fsdsp f1, 16(sp)
+        cpu.set_reg(2, 0x2000);
+        cpu.set_f64(1, 3.5);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.bus.read_u64(0x2010), Ok(3.5f64.to_bits()));
+    }
+
+    #[test]
+    fn d_fflags_accumulate_and_frm_dyn() {
+        // DZ then OF+NX accumulate in fcsr (0x08 | 0x04 | 0x01).
+        let code = [
+            enc_fp(0x0d, 2, 1, 0, 3), // fdiv.d f3, f1, f2 (1/0 -> DZ)
+            enc_fp(0x09, 5, 4, 0, 6), // fmul.d f6, f4, f5 (1e308^2 -> OF+NX)
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.set_f64(1, 1.0);
+        cpu.set_f64(2, 0.0);
+        cpu.set_f64(4, 1e308);
+        cpu.set_f64(5, 1e308);
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        assert_eq!(fflags(&cpu), 0x08 | 0x04 | 0x01);
+        // rm=7 (DYN) takes frm: frm=1 (RTZ) truncates 2.9 -> 2, while
+        // rm=0 (RNE) rounds 2.9 -> 3.
+        let code = [
+            enc_fp(0x21, 0, 1, 7, 3), // fcvt.w.d x3, f1 (rm=DYN)
+            enc_fp(0x21, 0, 1, 0, 4), // fcvt.w.d x4, f1 (rm=RNE)
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.set_f64(1, 2.9);
+        cpu.csrs.write(CSR_FRM, 1);
+        assert_eq!(cpu.run(2), RunOutcome::Completed);
+        assert_eq!(cpu.reg(3), 2);
+        assert_eq!(cpu.reg(4), 3);
     }
 }

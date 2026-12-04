@@ -1,9 +1,8 @@
-//! Table-driven decoder for RV64IMAF + Zicsr.
+//! Table-driven decoder for RV64IMAFD + Zicsr.
 //!
 //! Decoding and execution are separate steps: [`decode`] turns a raw
 //! 32-bit word into an [`Instruction`]; the CPU executes that. Unknown
-//! or reserved encodings — including the D opcodes, which land in a
-//! later round — decode to [`Instruction::Illegal`] and trap as
+//! or reserved encodings decode to [`Instruction::Illegal`] and trap as
 //! `IllegalInstruction` instead of panicking.
 //!
 //! Compressed (RVC) instructions are handled by [`expand_compressed`],
@@ -15,8 +14,8 @@
 //! compressed instruction executes exactly like its 32-bit form, only
 //! with a 2-byte fall-through. There are no RV64 compressed
 //! single-precision forms — C.FLW/C.FSW are RV32-only; the quadrant-0
-//! funct3 1/5 slots are C.FLD/C.FSD (D) and stay `None` until the D
-//! round.
+//! funct3 1/5 slots are C.FLD/C.FSD (D) and the quadrant-2 funct3 1/5
+//! slots are C.FLDSP/C.FSDSP.
 //!
 //! Immediate extraction follows the proven core exactly, including the
 //! fixes the kernel boot forced: LUI/AUIPC sign-extend the 20-bit
@@ -207,24 +206,25 @@ pub enum Instruction {
         rs1: usize,
         rs2: usize,
     },
-    /// F-extension single-precision load (opcode 0x07, funct3 2 = FLW).
-    /// funct3 3 is FLD (D) and stays `Illegal`.
+    /// FP load (opcode 0x07): FLW (funct3 2, S) or FLD (funct3 3, D).
+    /// `is_double` selects the width.
     FloatLoad {
         rd: usize,
         rs1: usize,
         imm: i64,
+        is_double: bool,
     },
-    /// F-extension single-precision store (opcode 0x27, funct3 2 = FSW).
-    /// funct3 3 is FSD (D) and stays `Illegal`.
+    /// FP store (opcode 0x27): FSW (funct3 2, S) or FSD (funct3 3, D).
+    /// `is_double` selects the width.
     FloatStore {
         rs1: usize,
         rs2: usize,
         imm: i64,
+        is_double: bool,
     },
-    /// F-extension fused multiply-add (opcodes 0x43/0x47/0x4b/0x4f):
+    /// Fused multiply-add (opcodes 0x43/0x47/0x4b/0x4f):
     /// FMADD / FMSUB / FNMSUB / FNMADD. `rm` is funct3; `rs3` is bits
-    /// [31:27]. Only fmt=0 (S, funct7 bits [1:0] == 0) decodes — fmt=1
-    /// is the D form and stays `Illegal`.
+    /// [31:27]. `is_double` is fmt (funct7 bits [1:0]): 0 = S, 1 = D.
     Fma {
         opcode: u32,
         rm: u32,
@@ -232,12 +232,14 @@ pub enum Instruction {
         rs1: usize,
         rs2: usize,
         rs3: usize,
+        is_double: bool,
     },
-    /// F-extension FP-OP (opcode 0x53, single-precision only: even
-    /// `funct7`). `funct3` is the rounding mode for the arithmetic /
-    /// convert ops and the operation selector for FSGNJ / FMIN / FMAX /
-    /// FCMP / FCLASS / FMV. Odd `funct7` (D) and FCVT.S.D (0x22/0x23)
-    /// stay `Illegal`.
+    /// FP-OP (opcode 0x53): even `funct7` is single-precision, odd
+    /// `funct7` is double-precision. `funct3` is the rounding mode for
+    /// the arithmetic / convert ops and the operation selector for
+    /// FSGNJ / FMIN / FMAX / FCMP / FCLASS / FMV. funct7 0x22 is
+    /// FCVT.S.D (rs2 must be 1), 0x23 is FCVT.D.S (rs2 must be 0).
+    /// There is no FMV.D.X, so funct7 0x79 stays `Illegal`.
     FloatOp {
         funct7: u32,
         funct3: u32,
@@ -245,8 +247,7 @@ pub enum Instruction {
         rs1: usize,
         rs2: usize,
     },
-    /// Unknown, reserved, or not-yet-implemented (D) encoding.
-    /// Carries the raw word for `mtval`.
+    /// Unknown or reserved encoding. Carries the raw word for `mtval`.
     Illegal(u32),
 }
 
@@ -396,34 +397,34 @@ pub fn decode(raw: u32) -> Instruction {
             _ => Instruction::Illegal(raw),
         },
         0x07 => {
-            // FLW (funct3 2). funct3 3 is FLD (D) — Round 4b.
-            if f.funct3 == 2 {
-                Instruction::FloatLoad {
+            // FLW (funct3 2) / FLD (funct3 3).
+            match f.funct3 {
+                2 | 3 => Instruction::FloatLoad {
                     rd: f.rd,
                     rs1: f.rs1,
                     imm: f.imm_i,
-                }
-            } else {
-                Instruction::Illegal(raw)
+                    is_double: f.funct3 == 3,
+                },
+                _ => Instruction::Illegal(raw),
             }
         }
         0x27 => {
-            // FSW (funct3 2). funct3 3 is FSD (D) — Round 4b.
-            if f.funct3 == 2 {
-                Instruction::FloatStore {
+            // FSW (funct3 2) / FSD (funct3 3).
+            match f.funct3 {
+                2 | 3 => Instruction::FloatStore {
                     rs1: f.rs1,
                     rs2: f.rs2,
                     imm: f.imm_s,
-                }
-            } else {
-                Instruction::Illegal(raw)
+                    is_double: f.funct3 == 3,
+                },
+                _ => Instruction::Illegal(raw),
             }
         }
         0x43 | 0x47 | 0x4b | 0x4f => {
-            // FMA.S: fmt is funct7 bits [1:0]; fmt=1 is the D form.
-            // rm (funct3) 5/6 are reserved.
+            // FMA: fmt is funct7 bits [1:0] (0 = S, 1 = D; 2/3
+            // reserved). rm (funct3) 5/6 are reserved.
             let fmt = f.funct7 & 0x3;
-            if fmt != 0 || !rm_valid(f.funct3) {
+            if fmt > 1 || !rm_valid(f.funct3) {
                 Instruction::Illegal(raw)
             } else {
                 Instruction::Fma {
@@ -433,24 +434,32 @@ pub fn decode(raw: u32) -> Instruction {
                     rs1: f.rs1,
                     rs2: f.rs2,
                     rs3: f.rs3,
+                    is_double: fmt == 1,
                 }
             }
         }
         0x53 => {
-            // FP-OP, single-precision only (even funct7; odd is D).
-            // funct3 is rm for the arithmetic/convert ops and the op
-            // selector for FSGNJ/FMIN/FMAX/FCMP/FCLASS/FMV.
+            // FP-OP: even funct7 is S, odd funct7 is D (the low bit
+            // of funct7 is the fmt bit). funct3 is rm for the
+            // arithmetic/convert ops and the op selector for FSGNJ /
+            // FMIN / FMAX / FCMP / FCLASS / FMV. 0x22 is FCVT.S.D
+            // (rs2 must be 1), 0x23 is FCVT.D.S (rs2 must be 0).
+            // 0x79 (FMV.D.X) does not exist and stays Illegal.
             let ok = match f.funct7 {
-                0x00 | 0x04 | 0x08 | 0x0c => rm_valid(f.funct3), // FADD/SUB/MUL/DIV
-                0x2c => f.rs2 == 0 && rm_valid(f.funct3),        // FSQRT (rs2 must be 0)
-                0x10 => f.funct3 <= 2,                           // FSGNJ/SGNJN/SGNJX
-                0x14 => f.funct3 <= 1,                           // FMIN/FMAX
-                0x20 => f.rs2 <= 3 && rm_valid(f.funct3),        // FCVT.W/WU/L/LU.S
-                0x50 => f.funct3 <= 2,                           // FLE/FLT/FEQ
-                0x60 => f.rs2 <= 3 && rm_valid(f.funct3),        // FCVT.S.W/WU/L/LU
-                0x70 => f.funct3 == 0 && f.rs2 <= 1,             // FMV.X.W / FCLASS.S
-                0x78 => f.funct3 == 0 && f.rs2 == 0,             // FMV.W.X
-                _ => false, // odd funct7 (D), 0x22/0x23 (FCVT.S.D/D.S), rest
+                0x00 | 0x01 | 0x04 | 0x05 | 0x08 | 0x09 | 0x0c | 0x0d => {
+                    rm_valid(f.funct3) // FADD/SUB/MUL/DIV (.S/.D)
+                }
+                0x2c | 0x2d => f.rs2 == 0 && rm_valid(f.funct3), // FSQRT (rs2 must be 0)
+                0x10 | 0x11 => f.funct3 <= 2,                    // FSGNJ/SGNJN/SGNJX
+                0x14 | 0x15 => f.funct3 <= 1,                    // FMIN/FMAX
+                0x20 | 0x21 => f.rs2 <= 3 && rm_valid(f.funct3), // FCVT.W/WU/L/LU (.S/.D)
+                0x22 => f.rs2 == 1 && rm_valid(f.funct3),        // FCVT.S.D
+                0x23 => f.rs2 == 0 && rm_valid(f.funct3),        // FCVT.D.S
+                0x50 | 0x51 => f.funct3 <= 2,                    // FLE/FLT/FEQ
+                0x60 | 0x61 => f.rs2 <= 3 && rm_valid(f.funct3), // FCVT.S/D.W/WU/L/LU
+                0x70 | 0x71 => f.funct3 == 0 && f.rs2 <= 1,      // FMV.X / FCLASS (.W/.D)
+                0x78 => f.funct3 == 0 && f.rs2 == 0,             // FMV.W.X (S only)
+                _ => false, // 0x79 (FMV.D.X) does not exist; rest reserved
             };
             if !ok {
                 Instruction::Illegal(raw)
@@ -542,8 +551,7 @@ pub fn decode(raw: u32) -> Instruction {
 }
 
 /// Expand a 16-bit RVC instruction into its 32-bit equivalent.
-/// Returns `None` for reserved encodings and for the D forms
-/// (c.fld/c.fsd/c.fldsp/c.fsdsp), which land with the D round.
+/// Returns `None` for reserved encodings.
 ///
 /// Ported from the proven core (`rv64emu::cpu::expand_compressed`),
 /// including the fixes the kernel boot forced there; the comments
@@ -616,9 +624,12 @@ pub fn expand_compressed(insn: u16) -> Option<u32> {
                 }
                 Some(enc_i(nzuimm as u32, 2, 0, rs2p, 0x13))
             }
-            // c.fld is D — Round 4b. (In RV64 this slot is NOT c.flw;
-            // C.FLW/C.FSW are RV32-only.)
-            1 => None,
+            // c.fld (D): uimm[5:3]=insn[12:10], uimm[7:6]=insn[6:5].
+            // (In RV64 this slot is NOT c.flw; C.FLW is RV32-only.)
+            1 => {
+                let imm = (((insn >> 10) & 0x7) << 3) | (((insn >> 5) & 0x3) << 6);
+                Some(enc_i(imm as u32, rdp, 3, rs2p, 0x07))
+            }
             2 => {
                 // c.lw
                 let imm = (((insn >> 10) & 0x7) << 3)
@@ -631,8 +642,11 @@ pub fn expand_compressed(insn: u16) -> Option<u32> {
                 let imm = (((insn >> 10) & 0x7) << 3) | (((insn >> 5) & 0x3) << 6);
                 Some(enc_i(imm as u32, rdp, 3, rs2p, 0x03))
             }
-            // c.fsd is D — Round 4b.
-            5 => None,
+            // c.fsd (D): same immediate layout as c.fld.
+            5 => {
+                let imm = (((insn >> 10) & 0x7) << 3) | (((insn >> 5) & 0x3) << 6);
+                Some(enc_s(imm as u32, rs2p, rdp, 3, 0x27))
+            }
             6 => {
                 // c.sw
                 let imm = (((insn >> 10) & 0x7) << 3)
@@ -787,8 +801,18 @@ pub fn expand_compressed(insn: u16) -> Option<u32> {
                 let shamt = (((insn >> 12) & 0x1) << 5) | ((insn >> 2) & 0x1f);
                 Some(enc_i(shamt as u32, rd_rs1, 1, rd_rs1, 0x13))
             }
-            // c.fldsp is D — Round 4b.
-            1 => None,
+            // c.fldsp (D): uimm[5]=insn[12], uimm[4:3]=insn[6:5],
+            // uimm[8:6]=insn[4:2] (same layout as c.ldsp). rd==0 is
+            // reserved, as for c.lwsp/c.ldsp.
+            1 => {
+                if rd_rs1 == 0 {
+                    return None;
+                }
+                let imm = (((insn >> 12) & 0x1) << 5)
+                    | (((insn >> 5) & 0x3) << 3)
+                    | (((insn >> 2) & 0x7) << 6);
+                Some(enc_i(imm as u32, 2, 3, rd_rs1, 0x07))
+            }
             2 => {
                 // c.lwsp: uimm[5]=insn[12], uimm[4:2]=insn[6:4],
                 // uimm[7:6]=insn[3:2]. rd==0 is reserved.
@@ -841,8 +865,12 @@ pub fn expand_compressed(insn: u16) -> Option<u32> {
                     Some(enc_r(0, rs2, rd_rs1, 0, rd_rs1, 0x33))
                 }
             }
-            // c.fsdsp is D — Round 4b.
-            5 => None,
+            // c.fsdsp (D): uimm[5:3]=insn[12:10], uimm[8:6]=insn[9:7]
+            // (same layout as c.sdsp).
+            5 => {
+                let imm = (((insn >> 10) & 0x7) << 3) | (((insn >> 7) & 0x7) << 6);
+                Some(enc_s(imm as u32, rs2, 2, 3, 0x27))
+            }
             6 => {
                 // c.swsp
                 let imm = (((insn >> 9) & 0xf) << 2) | (((insn >> 7) & 0x3) << 6);
@@ -1061,18 +1089,28 @@ mod tests {
         assert!(matches!(decode(bad_f3), Instruction::Illegal(_)));
         let bad_f5 = ((5 << 2) << 25) | (2 << 15) | (3 << 12) | (1 << 7) | 0x2f;
         assert!(matches!(decode(bad_f5), Instruction::Illegal(_)));
-        // flw (F) now decodes to FloatLoad; fld (D) is still illegal.
+        // flw (F) decodes to FloatLoad (S); fld (D) decodes to
+        // FloatLoad with is_double set.
         let flw = enc_i(0, 2, 2, 1, 0x07);
         assert_eq!(
             decode(flw),
             Instruction::FloatLoad {
                 rd: 1,
                 rs1: 2,
-                imm: 0
+                imm: 0,
+                is_double: false,
             }
         );
         let fld = enc_i(0, 2, 3, 1, 0x07);
-        assert!(matches!(decode(fld), Instruction::Illegal(_)));
+        assert_eq!(
+            decode(fld),
+            Instruction::FloatLoad {
+                rd: 1,
+                rs1: 2,
+                imm: 0,
+                is_double: true,
+            }
+        );
         // unknown opcode 0x00
         assert!(matches!(decode(0x0000_0000), Instruction::Illegal(_)));
         // 16-bit (compressed) word: low bits != 0b11
@@ -1149,6 +1187,44 @@ mod tests {
                 rs2: 9,
             }
         );
+        // c.fld f8, 0(x8) is 0x2000; c.fsd f8, 0(x8) is 0xa000.
+        assert_eq!(
+            decode(expand_compressed(0x2000).unwrap()),
+            Instruction::FloatLoad {
+                rd: 8,
+                rs1: 8,
+                imm: 0,
+                is_double: true,
+            }
+        );
+        assert_eq!(
+            decode(expand_compressed(0xa000).unwrap()),
+            Instruction::FloatStore {
+                rs1: 8,
+                rs2: 8,
+                imm: 0,
+                is_double: true,
+            }
+        );
+        // c.fldsp f1, 0(x2) is 0x2082; c.fsdsp f0, 0(x2) is 0xa002.
+        assert_eq!(
+            decode(expand_compressed(0x2082).unwrap()),
+            Instruction::FloatLoad {
+                rd: 1,
+                rs1: 2,
+                imm: 0,
+                is_double: true,
+            }
+        );
+        assert_eq!(
+            decode(expand_compressed(0xa002).unwrap()),
+            Instruction::FloatStore {
+                rs1: 2,
+                rs2: 0,
+                imm: 0,
+                is_double: true,
+            }
+        );
         // c.j +16 is 0xa801.
         assert_eq!(
             decode(expand_compressed(0xa801).unwrap()),
@@ -1177,13 +1253,9 @@ mod tests {
         // c.addi4spn with nzuimm==0 (0x0000 is the same word; use
         // rd'=1 to show the immediate is what matters: 0x0004).
         assert_eq!(expand_compressed(0x0004), None);
-        // c.fld / c.fsd / c.fldsp / c.fsdsp are D — Round 4b. (In RV64
-        // these slots are NOT c.flw/c.fsw; those are RV32-only.)
-        assert_eq!(expand_compressed(0x2000), None); // c.fld
-        assert_eq!(expand_compressed(0xa000), None); // c.fsd
-        assert_eq!(expand_compressed(0x2002), None); // c.fldsp
-        assert_eq!(expand_compressed(0xa002), None); // c.fsdsp
-                                                     // c.lui with imm==0 (0x6081) and c.addi16sp with imm==0 (0x6101).
+        // c.fldsp with rd==0 (0x2002) is reserved.
+        assert_eq!(expand_compressed(0x2002), None);
+        // c.lui with imm==0 (0x6081) and c.addi16sp with imm==0 (0x6101).
         assert_eq!(expand_compressed(0x6081), None);
         assert_eq!(expand_compressed(0x6101), None);
         // c.lwsp / c.ldsp with rd==0 (0x4002 / 0x6002).
@@ -1200,7 +1272,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_f_forms_and_d_still_illegal() {
+    fn decode_f_and_d_forms() {
         let enc_r = |funct7: u32, rs2: u32, rs1: u32, funct3: u32, rd: u32, opcode: u32| {
             (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode
         };
@@ -1211,12 +1283,21 @@ mod tests {
             Instruction::FloatStore {
                 rs1: 2,
                 rs2: 1,
-                imm: 8
+                imm: 8,
+                is_double: false,
             }
         );
-        // fsd (funct3 3) is D — illegal.
+        // fsd (funct3 3) decodes to FloatStore with is_double set.
         let fsd = (enc_s(8, 1, 2, 3) & !0x7f) | 0x27;
-        assert!(matches!(decode(fsd), Instruction::Illegal(_)));
+        assert_eq!(
+            decode(fsd),
+            Instruction::FloatStore {
+                rs1: 2,
+                rs2: 1,
+                imm: 8,
+                is_double: true,
+            }
+        );
         // fmadd.s f1, f2, f3, f4 (rs3=4 in bits[31:27], rm=0).
         let fmadd = (4 << 27) | (3 << 20) | (2 << 15) | (1 << 7) | 0x43;
         assert_eq!(
@@ -1228,23 +1309,37 @@ mod tests {
                 rs1: 2,
                 rs2: 3,
                 rs3: 4,
+                is_double: false,
             }
         );
-        // fnmsub.s (0x4b, fmt S) decodes; fmadd.d (0x43, fmt=1) is D.
+        // fnmsub.s (0x4b, fmt S) decodes; fmadd.d (0x43, fmt=1)
+        // decodes with is_double set; fmt=2 is reserved.
         let fnmsub = (4 << 27) | (3 << 20) | (2 << 15) | (1 << 7) | 0x4b;
         assert!(matches!(
             decode(fnmsub),
-            Instruction::Fma { opcode: 0x4b, .. }
+            Instruction::Fma {
+                opcode: 0x4b,
+                is_double: false,
+                ..
+            }
         ));
         let fmadd_d = (1 << 25) | fmadd;
-        assert!(matches!(decode(fmadd_d), Instruction::Illegal(_)));
+        assert!(matches!(
+            decode(fmadd_d),
+            Instruction::Fma {
+                is_double: true,
+                ..
+            }
+        ));
+        let fmadd_fmt2 = (2 << 25) | fmadd;
+        assert!(matches!(decode(fmadd_fmt2), Instruction::Illegal(_)));
         // fmadd.s with rm=5 (reserved) is illegal; rm=7 (DYN) is legal.
         assert!(matches!(decode(fmadd | (5 << 12)), Instruction::Illegal(_)));
         assert!(matches!(
             decode(fmadd | (7 << 12)),
             Instruction::Fma { rm: 7, .. }
         ));
-        // fadd.s / fsub.s / fmul.s / fdiv.s / fsqrt.s.
+        // fadd.s / fsub.s / fmul.s / fdiv.s / fsqrt.s, and the .D forms.
         assert_eq!(
             decode(enc_r(0x00, 3, 2, 0, 1, 0x53)),
             Instruction::FloatOp {
@@ -1264,13 +1359,45 @@ mod tests {
             decode(enc_r(0x2c, 3, 2, 0, 1, 0x53)),
             Instruction::Illegal(_)
         ));
-        // fadd.d (funct7 0x01) and fcvt.s.d (0x22) are D — illegal.
+        // fadd.d (funct7 0x01), fsqrt.d (0x2d), fcvt.s.d (0x22,
+        // rs2=1), fcvt.d.s (0x23, rs2=0) all decode now.
         assert!(matches!(
             decode(enc_r(0x01, 3, 2, 0, 1, 0x53)),
-            Instruction::Illegal(_)
+            Instruction::FloatOp { funct7: 0x01, .. }
+        ));
+        assert!(matches!(
+            decode(enc_r(0x2d, 0, 2, 0, 1, 0x53)),
+            Instruction::FloatOp { funct7: 0x2d, .. }
         ));
         assert!(matches!(
             decode(enc_r(0x22, 1, 2, 0, 1, 0x53)),
+            Instruction::FloatOp { funct7: 0x22, .. }
+        ));
+        assert!(matches!(
+            decode(enc_r(0x23, 0, 2, 0, 1, 0x53)),
+            Instruction::FloatOp { funct7: 0x23, .. }
+        ));
+        // FCVT.S.D with rs2 != 1 and FCVT.D.S with rs2 != 0 are illegal.
+        assert!(matches!(
+            decode(enc_r(0x22, 0, 2, 0, 1, 0x53)),
+            Instruction::Illegal(_)
+        ));
+        assert!(matches!(
+            decode(enc_r(0x23, 1, 2, 0, 1, 0x53)),
+            Instruction::Illegal(_)
+        ));
+        // FMV.D.X (funct7 0x79) does not exist — illegal, as are
+        // fmv.x.d with a nonzero funct3 and fclass.d with rs2=2.
+        assert!(matches!(
+            decode(enc_r(0x79, 0, 2, 0, 1, 0x53)),
+            Instruction::Illegal(_)
+        ));
+        assert!(matches!(
+            decode(enc_r(0x71, 1, 2, 1, 1, 0x53)),
+            Instruction::Illegal(_)
+        ));
+        assert!(matches!(
+            decode(enc_r(0x71, 2, 2, 0, 1, 0x53)),
             Instruction::Illegal(_)
         ));
         // fsgnj (funct3 0..2 ok, 3 illegal), fmin/fmax (0/1 ok, 2 illegal).
