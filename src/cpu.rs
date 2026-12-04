@@ -22,9 +22,7 @@
 //! instruction expands to its 32-bit equivalent (`decode::
 //! expand_compressed`) and executes with a 2-byte fall-through.
 
-use crate::csr::{
-    CsrFile, CSR_COUNTERS_END, CSR_COUNTERS_START, CSR_FCSR, CSR_FFLAGS, CSR_FRM, CSR_MISA,
-};
+use crate::csr::{CsrFile, CSR_FCSR, CSR_FFLAGS, CSR_FRM, CSR_MISA};
 use crate::decode::{decode, expand_compressed, CsrOp, CsrSrc, Instruction};
 use crate::mmu::{MemoryBus, Trap, TrapKind};
 
@@ -1470,10 +1468,15 @@ impl<B: MemoryBus> Cpu<B> {
             CsrSrc::Imm(zimm) => zimm,
         };
         let old = self.csrs.read(csr, self.cycles, self.instret, self.cycles);
-        // Writes to the read-only counter CSRs fault — but only for the
-        // write forms (CSRRW/CSRRWI); CSRRS/CSRRC with a zero source is
-        // a read-only access and does not fault.
-        if (CSR_COUNTERS_START..CSR_COUNTERS_END).contains(&csr) && matches!(op, CsrOp::Write) {
+        // CSRRS/CSRRC with a zero source never writes (read-only access).
+        let writes = !(matches!(op, CsrOp::Set | CsrOp::Clear) && src_value == 0);
+        // Writes to a read-only CSR (bits [11:10] == 0b11) fault. This
+        // covers the counters (0xc00..0xc80) and the M-mode ID
+        // registers (0xf11..0xf14), for CSRRW and for CSRRS/CSRRC
+        // with a nonzero source. (Round 5: CSRRS to a counter with a
+        // nonzero rs1 used to slip through silently, because only the
+        // CSRRW form was checked.)
+        if writes && (csr >> 10) & 0x3 == 0x3 {
             return Err(Trap::new(TrapKind::IllegalInstruction, csr as u64));
         }
         let new_value = match op {
@@ -1481,8 +1484,6 @@ impl<B: MemoryBus> Cpu<B> {
             CsrOp::Set => old | src_value,
             CsrOp::Clear => old & !src_value,
         };
-        // CSRRS/CSRRC with a zero source never writes (read-only access).
-        let writes = !(matches!(op, CsrOp::Set | CsrOp::Clear) && src_value == 0);
         if writes {
             self.csrs.write(csr, new_value);
         }
@@ -2485,6 +2486,48 @@ mod tests {
     }
 
     #[test]
+    fn csr_read_only_write_faults_for_all_write_forms() {
+        // Round 5: CSRRS/CSRRC with a nonzero source is a write, so
+        // it faults on a read-only CSR just like CSRRW does.
+        // csrrs x1, cycle, x2 (rs1 = x2 != 0) faults.
+        let mut cpu = cpu_with(&[enc_i(0xc00, 2, 2, 1, 0x73)]);
+        cpu.set_reg(2, 1);
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, 0xc00))
+        );
+        // csrrc x1, cycle, x2 faults too.
+        let mut cpu = cpu_with(&[enc_i(0xc00, 2, 3, 1, 0x73)]);
+        cpu.set_reg(2, 1);
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, 0xc00))
+        );
+        // csrrsi x1, cycle, 1 (immediate form, nonzero) faults.
+        let mut cpu = cpu_with(&[enc_i(0xc00, 1, 6, 1, 0x73)]);
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, 0xc00))
+        );
+        // csrrs x1, cycle, x0 (zero source) is a pure read: fine.
+        let mut cpu = cpu_with(&[enc_i(0xc00, 0, 2, 1, 0x73)]);
+        cpu.cycles = 40;
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(1), 41);
+        // csrrw to mhartid (0xf14, read-only, M-level) faults in
+        // M-mode too — not just the counters.
+        let mut cpu = cpu_with(&[enc_i(0xf14, 2, 1, 1, 0x73)]);
+        assert_eq!(
+            cpu.step(),
+            StepOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, 0xf14))
+        );
+        // ...but csrrs mhartid, x0 still reads fine.
+        let mut cpu = cpu_with(&[enc_i(0xf14, 0, 2, 1, 0x73)]);
+        assert_eq!(cpu.step(), StepOutcome::Ran);
+        assert_eq!(cpu.reg(1), 0);
+    }
+
+    #[test]
     fn csr_privilege_check() {
         // U-mode may not touch mstatus (0x300 needs M).
         let mut cpu = cpu_with(&[enc_i(0x300, 0, 2, 1, 0x73)]);
@@ -3416,7 +3459,9 @@ mod tests {
             (0x7fc0_0000, 1 << 9), // quiet NaN
         ];
         for (bits, want) in cases {
-            let mut cpu = cpu_with(&[enc_fp(0x70, 1, 1, 0, 3)]);
+            // FCLASS.S is funct3 1, rs2 1 (Round 5: the funct3-0
+            // form used here before is a reserved encoding).
+            let mut cpu = cpu_with(&[enc_fp(0x70, 1, 1, 1, 3)]);
             cpu.set_f32(1, f32::from_bits(bits));
             assert_eq!(cpu.step(), StepOutcome::Ran);
             assert_eq!(cpu.reg(3), want, "fclass of {bits:#x}");
@@ -3958,7 +4003,9 @@ mod tests {
             (0x7ff8_0000_0000_0000, 1 << 9), // quiet NaN
         ];
         for (bits, want) in cases {
-            let mut cpu = cpu_with(&[enc_fp(0x71, 1, 1, 0, 3)]);
+            // FCLASS.D is funct3 1, rs2 1 (Round 5: funct3 0 here
+            // before was a reserved encoding).
+            let mut cpu = cpu_with(&[enc_fp(0x71, 1, 1, 1, 3)]);
             cpu.set_f64(1, f64::from_bits(bits));
             assert_eq!(cpu.step(), StepOutcome::Ran);
             assert_eq!(cpu.reg(3), want, "fclass.d of {bits:#x}");

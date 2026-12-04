@@ -457,9 +457,18 @@ pub fn decode(raw: u32) -> Instruction {
                 0x23 => f.rs2 == 0 && rm_valid(f.funct3),        // FCVT.D.S
                 0x50 | 0x51 => f.funct3 <= 2,                    // FLE/FLT/FEQ
                 0x60 | 0x61 => f.rs2 <= 3 && rm_valid(f.funct3), // FCVT.S/D.W/WU/L/LU
-                0x70 | 0x71 => f.funct3 == 0 && f.rs2 <= 1,      // FMV.X / FCLASS (.W/.D)
-                0x78 => f.funct3 == 0 && f.rs2 == 0,             // FMV.W.X (S only)
-                _ => false, // 0x79 (FMV.D.X) does not exist; rest reserved
+                0x70 | 0x71 => {
+                    // FMV.X (funct3 0, rs2 0) / FCLASS (funct3 1,
+                    // rs2 1). Round 5: this used to require
+                    // funct3 == 0, which rejected the real FCLASS
+                    // encoding (funct3 1) and accepted the reserved
+                    // funct3 0 / rs2 1 form; the Round 4 tests had
+                    // encoded FCLASS with funct3 0, so they tested
+                    // the reserved form instead of the real one.
+                    (f.funct3 == 0 && f.rs2 == 0) || (f.funct3 == 1 && f.rs2 == 1)
+                }
+                0x78 => f.funct3 == 0 && f.rs2 == 0, // FMV.W.X (S only)
+                _ => false,                          // 0x79 (FMV.D.X) does not exist; rest reserved
             };
             if !ok {
                 Instruction::Illegal(raw)
@@ -1393,12 +1402,23 @@ mod tests {
             Instruction::Illegal(_)
         ));
         assert!(matches!(
-            decode(enc_r(0x71, 1, 2, 1, 1, 0x53)),
+            decode(enc_r(0x71, 0, 2, 1, 1, 0x53)),
             Instruction::Illegal(_)
         ));
         assert!(matches!(
             decode(enc_r(0x71, 2, 2, 0, 1, 0x53)),
             Instruction::Illegal(_)
+        ));
+        // The real fclass.d encoding (funct3 1, rs2 1) decodes.
+        // (Round 5: the funct3-0 form used to be accepted here; it
+        // is reserved, not FCLASS.)
+        assert!(matches!(
+            decode(enc_r(0x71, 1, 2, 1, 1, 0x53)),
+            Instruction::FloatOp {
+                funct7: 0x71,
+                funct3: 1,
+                ..
+            }
         ));
         // fsgnj (funct3 0..2 ok, 3 illegal), fmin/fmax (0/1 ok, 2 illegal).
         assert!(matches!(
@@ -1418,7 +1438,7 @@ mod tests {
             Instruction::Illegal(_)
         ));
         // fcvt.w.s (rs2 0..3 ok, 4 illegal), feq (funct3 2), fclass
-        // (rs2 1), fmv.w.x (rs2 0), fmv.x.w (rs2 0).
+        // (funct3 1, rs2 1), fmv.w.x (rs2 0), fmv.x.w (rs2 0).
         assert!(matches!(
             decode(enc_r(0x20, 4, 2, 0, 1, 0x53)),
             Instruction::Illegal(_)
@@ -1432,8 +1452,14 @@ mod tests {
             }
         ));
         assert!(matches!(
-            decode(enc_r(0x70, 1, 2, 0, 1, 0x53)),
+            decode(enc_r(0x70, 1, 2, 1, 1, 0x53)),
             Instruction::FloatOp { funct7: 0x70, .. }
+        ));
+        // funct3 0 with rs2 1 is reserved (neither FMV.X.W nor
+        // FCLASS.S) — Round 5: this form used to decode.
+        assert!(matches!(
+            decode(enc_r(0x70, 1, 2, 0, 1, 0x53)),
+            Instruction::Illegal(_)
         ));
         assert!(matches!(
             decode(enc_r(0x78, 0, 2, 0, 1, 0x53)),

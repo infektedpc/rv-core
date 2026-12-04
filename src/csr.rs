@@ -52,11 +52,12 @@ pub const CSR_CYCLE: u16 = 0xc00;
 pub const CSR_TIME: u16 = 0xc01;
 pub const CSR_INSTRET: u16 = 0xc02;
 
-/// Counters are read-only CSRs (0xc00..0xc80); CSRRW/CSRRWI to them is
-/// an illegal instruction. CSRRS/CSRRC to them is a plain read.
-pub const CSR_COUNTERS_START: u16 = 0xc00;
-pub const CSR_COUNTERS_END: u16 = 0xc80;
-
+/// Read-only CSRs are the ones with address bits [11:10] == 0b11
+/// (counters 0xc00..0xcff, M-mode ID registers 0xf11..0xf14, ...);
+/// the CPU faults a write attempt to any of them (see `execute_csr`).
+/// CSRRW/CSRRWI to them is an illegal instruction. CSRRS/CSRRC to
+/// them is a plain read only when the source is zero.
+//
 // mstatus fields.
 pub const MSTATUS_SIE: u64 = 1 << 1;
 pub const MSTATUS_MIE: u64 = 1 << 3;
