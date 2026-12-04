@@ -1,0 +1,31 @@
+//! `rv-core` — the RV64 CPU core for `rv64-emu`.
+//!
+//! Pure Rust, zero dependencies. This round (Round 1) implements RV64I
+//! and Zicsr: a table-driven decoder ([`decode`]), the CSR file
+//! ([`CsrFile`]), a flat identity-mapped memory bus ([`FlatMemory`]),
+//! and the CPU itself ([`Cpu`]).
+//!
+//! The core is seeded from the proven `rv64emu` core
+//! (`riscv-emulator-android/crates/rv64emu/`), which booted a real
+//! Debian kernel and had 17 CPU bugs found and fixed in the process.
+//! The fixes that apply to RV64I are carried over here (see the module
+//! docs in `csr.rs` and `decode.rs`); M/A/C/F/D slot into the same
+//! decoder and executor in later rounds.
+
+pub mod cpu;
+pub mod csr;
+pub mod decode;
+pub mod mmu;
+
+pub use cpu::{Cpu, PrivilegeMode, RunOutcome, StepOutcome};
+pub use csr::{
+    CsrFile, CSR_CYCLE, CSR_FCSR, CSR_FFLAGS, CSR_FRM, CSR_INSTRET, CSR_MCAUSE, CSR_MEDELEG,
+    CSR_MEPC, CSR_MIDELEG, CSR_MIE, CSR_MIP, CSR_MISA, CSR_MSCRATCH, CSR_MSTATUS, CSR_MTVAL,
+    CSR_MTVEC, CSR_SATP, CSR_SCAUSE, CSR_SEPC, CSR_SIE, CSR_SIP, CSR_SSCRATCH, CSR_SSTATUS,
+    CSR_STVAL, CSR_STVEC, CSR_TIME, MIP_MEIP, MIP_MSIP, MIP_MTIP, MIP_SEIP, MIP_SSIP, MIP_STIP,
+    MSTATUS_FS_DIRTY, MSTATUS_FS_MASK, MSTATUS_FS_OFF, MSTATUS_FS_SHIFT, MSTATUS_MIE, MSTATUS_MPIE,
+    MSTATUS_MPP_MASK, MSTATUS_MPP_SHIFT, MSTATUS_MXR, MSTATUS_SIE, MSTATUS_SPIE, MSTATUS_SPP_SHIFT,
+    MSTATUS_SUM, SSTATUS_MASK,
+};
+pub use decode::{decode, extract_fields, sext, sext32, CsrOp, CsrSrc, Fields, Instruction};
+pub use mmu::{FlatMemory, MemoryBus, Perms, Trap, TrapKind};

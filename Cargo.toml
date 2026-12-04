@@ -1,0 +1,8 @@
+[package]
+name = "rv-core"
+version = "0.1.0"
+edition = "2021"
+description = "RV64I CPU core for rv64-emu: table-driven decoder, CSR file, flat memory bus"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
