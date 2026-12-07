@@ -651,8 +651,14 @@ pub fn expand_compressed(insn: u16) -> Option<u32> {
                 // `addi s1, sp, 0x40`, so s0 stayed stale and a later
                 // `sd a1, -0x38(s0)` wrote to the wrong stack slot,
                 // clobbering the saved ra with 0x60.
-                let nzuimm = (((insn >> 5) & 0x1) << 2)
-                    | (((insn >> 6) & 0x1) << 3)
+                // nzuimm[2] = inst[6], nzuimm[3] = inst[5] (spec
+                // Table 16.2) — the two bits must not be swapped:
+                // 0x1028 (`addi a0, sp, 40`) expands to 36 if they
+                // are, which put a spin-mutex guard 4 bytes low and
+                // faulted the first RustOS println's GPU mirror
+                // with a misaligned `ld`.
+                let nzuimm = (((insn >> 5) & 0x1) << 3)
+                    | (((insn >> 6) & 0x1) << 2)
                     | (((insn >> 7) & 0xf) << 6)
                     | (((insn >> 11) & 0x3) << 4);
                 if nzuimm == 0 {
@@ -1167,6 +1173,23 @@ mod tests {
                 rd: 8,
                 rs1: 2,
                 imm: 0x40,
+            }
+        );
+        // c.addi4spn bits 2/3: nzuimm[2] = inst[6], nzuimm[3] =
+        // inst[5]. Halfword 0x1028 is `addi a0, sp, 40` (inst[5]
+        // set, inst[6] clear); swapping the two bits expands it
+        // to `addi a0, sp, 36` instead. That exact halfword is
+        // what RustOS's gpu::mirror emits for a spin-mutex guard
+        // address, and the 4-byte error faulted its first println
+        // on this emulator (QEMU emulates the misaligned load).
+        assert_eq!(
+            decode(expand_compressed(0x1028).unwrap()),
+            Instruction::OpImm {
+                funct3: 0,
+                funct7: 1,
+                rd: 10,
+                rs1: 2,
+                imm: 40,
             }
         );
         // c.nop (0x0001) -> addi x0, x0, 0.

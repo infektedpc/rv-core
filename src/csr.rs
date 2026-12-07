@@ -81,7 +81,18 @@ pub const MSTATUS_SUM: u64 = 1 << 18;
 pub const MSTATUS_MXR: u64 = 1 << 19;
 
 /// The sstatus view of mstatus: SIE, SPIE, SPP, FS, XS, SUM, MXR, UXL, SD.
-pub const SSTATUS_MASK: u64 = 0x8000_0000_0000_603f;
+///
+/// Bits: SIE 1, SPIE 5, SPP 8, FS 13-14, XS 15-16, SUM 18, MXR 19,
+/// UXL 32-33, SD 63. The old value (0x8000_0000_0000_603f) was
+/// wrong in both directions: it exposed MIE (bit 3) and the
+/// reserved low bits, and it dropped SPP, SUM, MXR, XS and UXL.
+/// That broke two things the RustOS kernel relies on: `csrs
+/// sstatus, SUM` never set SUM, so its userspace loader faulted
+/// on the first copy into a U-page; and `csrr sstatus` never
+/// showed SPP, so its trap entry took every S-mode fault down
+/// the U-mode path (sp = kernel_sp of the zeroed boot frame = 0)
+/// and looped in the handler prologue forever.
+pub const SSTATUS_MASK: u64 = 0x8000_0003_000D_E122;
 
 // mip/mie interrupt bits.
 pub const MIP_SSIP: u64 = 1 << 1;
@@ -111,8 +122,9 @@ impl CsrFile {
     }
 
     /// Read a CSR. `cycles`, `instret`, and `time` are the live counters
-    /// (the CPU passes its own; there is no CLINT yet, so TIME reads the
-    /// cycle count until Round 6).
+    /// (the CPU passes its own cycle count as `time` — and the CLINT
+    /// ticks `mtime` 1:1 with cycles, so `time` == `mtime`, which is
+    /// what a guest needs to arm SBI timer deadlines against).
     pub fn read(&self, csr: u16, cycles: u64, instret: u64, time: u64) -> u64 {
         match csr {
             CSR_SSTATUS => self.regs[CSR_MSTATUS as usize] & SSTATUS_MASK,
@@ -217,6 +229,23 @@ mod tests {
         // Writing sstatus must not touch the M-only bits.
         csrs.raw_write(CSR_MSTATUS, 0);
         csrs.write(CSR_SSTATUS, 1 << 7); // MPIE is not in sstatus
+        assert_eq!(csrs.raw(CSR_MSTATUS), 0);
+        // SUM (bit 18) and SPP (bit 8) round-trip through sstatus:
+        // the RustOS boot sets SUM this way before loading
+        // userspace, and its trap entry reads SPP this way to
+        // tell S-mode traps from U-mode ones. The old mask
+        // dropped both, which stalled the RustOS boot in a
+        // trap-entry loop.
+        csrs.raw_write(CSR_MSTATUS, 0);
+        csrs.write(CSR_SSTATUS, MSTATUS_SUM | (1 << 8));
+        assert_eq!(csrs.raw(CSR_MSTATUS), MSTATUS_SUM | (1 << 8));
+        assert_eq!(csrs.read(CSR_SSTATUS, 0, 0, 0), MSTATUS_SUM | (1 << 8));
+        // MIE (bit 3) is M-only: not visible in sstatus, and not
+        // settable through it (the old mask wrongly included it).
+        csrs.raw_write(CSR_MSTATUS, MSTATUS_MIE);
+        assert_eq!(csrs.read(CSR_SSTATUS, 0, 0, 0) & MSTATUS_MIE, 0);
+        csrs.raw_write(CSR_MSTATUS, 0);
+        csrs.write(CSR_SSTATUS, MSTATUS_MIE);
         assert_eq!(csrs.raw(CSR_MSTATUS), 0);
     }
 
