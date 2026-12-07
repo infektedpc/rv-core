@@ -100,6 +100,26 @@ pub trait MemoryBus {
     /// instruction (a CSR write, trap entry, or trap return) is
     /// visible to the next fetch.
     fn set_vm_state(&mut self, _satp: u64, _privilege: u64, _sum: bool, _mxr: bool) {}
+
+    /// Register an LR/SC reservation for `hart` at `addr` in the
+    /// shared bus. Default: no-op — a private bus (e.g.
+    /// [`FlatMemory`]) has one hart, and the CPU's own
+    /// `reservation` field is the whole story there. A shared bus
+    /// (the system bus) records it so another hart's store to the
+    /// same address can invalidate it (see
+    /// [`MemoryBus::reservation_valid`]).
+    fn register_reservation(&mut self, _hart: usize, _addr: u64) {}
+
+    /// Drop `hart`'s reservation in the shared bus (on SC, trap, or
+    /// interrupt). Default: no-op.
+    fn clear_reservation(&mut self, _hart: usize) {}
+
+    /// Is `hart`'s reservation at `addr` still valid — i.e. has no
+    /// other hart stored to that address since the LR? Default:
+    /// true — a private bus has no other hart to invalidate it.
+    fn reservation_valid(&mut self, _hart: usize, _addr: u64) -> bool {
+        true
+    }
 }
 
 /// Page permissions for [`FlatMemory`].
@@ -663,6 +683,23 @@ impl<B: MemoryBus> MemoryBus for Sv39Memory<B> {
         self.privilege = privilege;
         self.sum = sum;
         self.mxr = mxr;
+    }
+
+    /// LR/SC reservations are a property of the shared physical
+    /// bus, not of the translation layer: forward them to the inner
+    /// bus (a translating bus must not answer them itself, or two
+    /// harts translating through different Sv39 wrappers would
+    /// never see each other's reservations).
+    fn register_reservation(&mut self, hart: usize, addr: u64) {
+        self.inner.register_reservation(hart, addr);
+    }
+
+    fn clear_reservation(&mut self, hart: usize) {
+        self.inner.clear_reservation(hart);
+    }
+
+    fn reservation_valid(&mut self, hart: usize, addr: u64) -> bool {
+        self.inner.reservation_valid(hart, addr)
     }
 }
 

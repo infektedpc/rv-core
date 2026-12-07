@@ -111,6 +111,11 @@ pub struct Cpu<B: MemoryBus> {
     pub fregs: [u64; 32],
     pub pc: u64,
     pub privilege: PrivilegeMode,
+    /// This hart's id (0 for a single-hart CPU; the system runner
+    /// sets it per hart). It names this CPU in the shared bus's
+    /// LR/SC reservation registry and in SBI calls (TIME/IPI/HSM),
+    /// and it is what `mhartid` reads. `Cpu::new` leaves it 0.
+    pub hart_id: usize,
     /// LR/SC reservation address (used in Round 3; present now).
     pub reservation: Option<u64>,
     pub csrs: CsrFile,
@@ -142,6 +147,7 @@ impl<B: MemoryBus> Cpu<B> {
             fregs: [0; 32],
             pc: 0,
             privilege: PrivilegeMode::Machine,
+            hart_id: 0,
             reservation: None,
             csrs,
             bus,
@@ -233,21 +239,21 @@ impl<B: MemoryBus> Cpu<B> {
             }
         }
         if let Some(cause) = self.check_interrupts() {
-            self.reservation = None;
+            self.clear_reservation();
             return StepOutcome::Interrupt(cause);
         }
         let pc = self.pc;
         // IALIGN=16 with RVC: any 2-byte-aligned pc is a valid fetch
         // address; odd pcs still fault.
         if !pc.is_multiple_of(2) {
-            self.reservation = None;
+            self.clear_reservation();
             let trap = Trap::new(TrapKind::InstructionAddressMisaligned, pc);
             self.take_trap(trap, pc);
             return StepOutcome::Trapped(trap);
         }
         let outcome = self.step_inner(pc);
         if !matches!(outcome, StepOutcome::Ran) {
-            self.reservation = None;
+            self.clear_reservation();
         }
         outcome
     }
@@ -379,6 +385,15 @@ impl<B: MemoryBus> Cpu<B> {
         self.effective_mip() & self.csrs.raw(CSR_MIE) != 0
     }
 
+    /// Drop this hart's LR/SC reservation, in the CPU and in the
+    /// shared bus's registry (a trap, interrupt, or SC ends the
+    /// reservation; a stale registry entry would let a later SC
+    /// consult a dead reservation).
+    pub fn clear_reservation(&mut self) {
+        self.reservation = None;
+        self.bus.clear_reservation(self.hart_id);
+    }
+
     /// Set or clear pending-interrupt bits in MIP (the hook the CLINT
     /// drives in Round 6b: MTIP when mtime reaches mtimecmp, MSIP
     /// for IPIs; the PLIC drives MEIP/SEIP). `mask` is one or more
@@ -438,7 +453,7 @@ impl<B: MemoryBus> Cpu<B> {
             self.privilege = PrivilegeMode::Machine;
             self.pc = self.csrs.raw(CSR_MTVEC) & !0x3;
         }
-        self.reservation = None;
+        self.clear_reservation();
     }
 
     /// Take an interrupt of `cause` (without the interrupt bit):
@@ -498,7 +513,7 @@ impl<B: MemoryBus> Cpu<B> {
                 tvec & !0x3
             };
         }
-        self.reservation = None;
+        self.clear_reservation();
     }
 
     /// Take the highest-priority pending enabled interrupt, if one
@@ -702,9 +717,11 @@ impl<B: MemoryBus> Cpu<B> {
                     _ => unreachable!("decoder validates store funct3"),
                 }
                 // A store to the reserved address invalidates the
-                // LR/SC reservation (exact-address granularity).
+                // LR/SC reservation (exact-address granularity),
+                // in this hart and — through the shared bus — in
+                // every other hart that reserved it.
                 if self.reservation == Some(addr) {
-                    self.reservation = None;
+                    self.clear_reservation();
                 }
                 Ok(ExecResult::Next(next))
             }
@@ -1069,20 +1086,28 @@ impl<B: MemoryBus> Cpu<B> {
         let b = self.reg(rs2);
         match funct5 {
             2 => {
-                // LR: load and set the reservation.
+                // LR: load and set the reservation, in this CPU
+                // and in the shared bus (so another hart's store
+                // to this address invalidates it — see
+                // `MemoryBus::reservation_valid`).
                 let value = if is_w {
                     crate::decode::sext32(self.bus.read_u32(addr)?)
                 } else {
                     self.bus.read_u64(addr)?
                 };
                 self.reservation = Some(addr);
+                self.bus.register_reservation(self.hart_id, addr);
                 self.set_reg(rd, value);
                 Ok(())
             }
             3 => {
-                // SC: store only if the reservation is still valid.
-                let ok = self.reservation == Some(addr);
-                self.reservation = None;
+                // SC: store only if the reservation is still valid —
+                // this hart's field AND the shared registry (a
+                // store by another hart clears the registry entry
+                // even though this hart's field still names it).
+                let ok = self.reservation == Some(addr)
+                    && self.bus.reservation_valid(self.hart_id, addr);
+                self.clear_reservation();
                 if ok {
                     if is_w {
                         self.bus.write_u32(addr, b as u32)?;
@@ -1135,9 +1160,11 @@ impl<B: MemoryBus> Cpu<B> {
                 } else {
                     self.bus.write_u64(addr, new_val)?;
                 }
-                // A store to the reserved address invalidates it.
+                // A store to the reserved address invalidates it
+                // (the bus write above already cleared the shared
+                // registry entry for every hart, including this one).
                 if self.reservation == Some(addr) {
-                    self.reservation = None;
+                    self.clear_reservation();
                 }
                 self.set_reg(rd, old);
                 Ok(())
