@@ -4292,6 +4292,52 @@ mod tests {
     }
 
     #[test]
+    fn store_misaligned_delegated_to_s_with_handoff() {
+        // Round 6 (Linux 7.4.0-rc6 faulted at 1.299B instructions,
+        // pc=0, after a non-delegated trap in an on_each_cpu func):
+        // a misaligned STORE in S-mode must trap to S (stvec), where
+        // the OS's misaligned-store handler lives — not to M. The
+        // handoff delegates medeleg bit 6 for exactly this reason:
+        // this emulator has no M-mode misaligned emulation (real
+        // OpenSBI emulates it in M-mode), so with bit 6 clear the
+        // store traps to M with mtvec=0 and the guest dies at pc=0.
+        let code = [
+            enc_u(0x2, 10, 0x37),       // lui x10, 0x2
+            enc_i(2, 10, 0, 10, 0x13),  // addi x10, x10, 2 -> 0x2002
+            enc_s(0, 1, 10, 3),         // sd x1, 0(x10) at 0x2002
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.privilege = PrivilegeMode::Supervisor;
+        cpu.csrs.apply_handoff_delegation();
+        cpu.csrs.raw_write(CSR_STVEC, 0x9000);
+        cpu.csrs.raw_write(CSR_MTVEC, 0x8000);
+        assert_eq!(
+            cpu.run(3),
+            RunOutcome::Trapped(Trap::new(TrapKind::StoreAddressMisaligned, 0x2002))
+        );
+        assert_eq!(cpu.csrs.raw(CSR_SEPC), 0x1008);
+        assert_eq!(cpu.csrs.raw(CSR_SCAUSE), 6);
+        assert_eq!(cpu.csrs.raw(CSR_STVAL), 0x2002);
+        assert_eq!(cpu.csrs.raw(CSR_MEPC), 0); // M untouched
+        assert_eq!(cpu.privilege, PrivilegeMode::Supervisor);
+        assert_eq!(cpu.pc, 0x9000);
+        // Contrast: the old OpenSBI value (0xb109, bit 6 clear)
+        // sends the same store to M — the exact failure mode.
+        let mut cpu = cpu_with(&code);
+        cpu.privilege = PrivilegeMode::Supervisor;
+        cpu.csrs.raw_write(CSR_MEDELEG, 0xb109);
+        cpu.csrs.raw_write(CSR_STVEC, 0x9000);
+        cpu.csrs.raw_write(CSR_MTVEC, 0x8000);
+        assert_eq!(
+            cpu.run(3),
+            RunOutcome::Trapped(Trap::new(TrapKind::StoreAddressMisaligned, 0x2002))
+        );
+        assert_eq!(cpu.csrs.raw(CSR_MEPC), 0x1008);
+        assert_eq!(cpu.privilege, PrivilegeMode::Machine);
+        assert_eq!(cpu.pc, 0x8000);
+    }
+
+    #[test]
     fn interrupt_priority_mei_first() {
         // All six pending + enabled in M-mode with MIE=1: taken in
         // the spec order MEI(11) > MSI(3) > MTI(7) > SEI(9) > SSI(1)

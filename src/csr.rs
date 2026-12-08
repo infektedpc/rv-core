@@ -55,10 +55,18 @@ pub const CSR_INSTRET: u16 = 0xc02;
 /// OpenSBI-style delegation handoff values (proven core, README fix
 /// #15): the relocate trampoline's expected page fault must trap to S
 /// (stvec), not to M (mtvec=0). `medeleg` delegates exceptions 0, 3,
-/// 4, 8, 9, 11, 13, 15 (instr-misaligned, breakpoint, load-misaligned,
-/// ecall-U/S/M, load/store page fault); `mideleg` delegates interrupts
-/// 1, 5, 9 (SSI, STI, SEI).
-pub const MEDELEG_HANDOFF: u64 = 0xb109;
+/// 4, 6, 8, 9, 11, 13, 15 (instr-misaligned, breakpoint,
+/// load-misaligned, STORE-misaligned, ecall-U/S/M, load/store page
+/// fault); `mideleg` delegates interrupts 1, 5, 9 (SSI, STI, SEI).
+/// Bit 6 (store/AMO address misaligned) is delegated on purpose:
+/// real OpenSBI leaves it clear (0xb109) but emulates misaligned
+/// stores in M-mode itself; this emulator has no M-mode misaligned
+/// emulation, so a misaligned store in S would trap to M with
+/// mtvec=0 and kill the guest (Linux 7.4.0-rc6 faulted exactly this
+/// way at 1.299B instructions, pc=0). The S-mode OS has a
+/// misaligned-store handler (CONFIG_RISCV_SCALAR_MISALIGNED), so
+/// delegating bit 6 hands the store to the OS instead.
+pub const MEDELEG_HANDOFF: u64 = 0xb149;
 pub const MIDELEG_HANDOFF: u64 = 0x222;
 /// (counters 0xc00..0xcff, M-mode ID registers 0xf11..0xf14, ...);
 /// the CPU faults a write attempt to any of them (see `execute_csr`).
@@ -335,7 +343,7 @@ mod tests {
         assert_eq!(csrs.raw(CSR_MEDELEG), 0);
         assert_eq!(csrs.raw(CSR_MIDELEG), 0);
         csrs.apply_handoff_delegation();
-        assert_eq!(csrs.raw(CSR_MEDELEG), 0xb109);
+        assert_eq!(csrs.raw(CSR_MEDELEG), 0xb149);
         assert_eq!(csrs.raw(CSR_MIDELEG), 0x222);
     }
 }
