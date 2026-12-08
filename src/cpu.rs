@@ -35,7 +35,7 @@ use crate::csr::{
     MSTATUS_SPIE, MSTATUS_SPP_SHIFT, MSTATUS_SUM,
 };
 use crate::decode::{decode, expand_compressed, CsrOp, CsrSrc, Instruction};
-use crate::mmu::{MemoryBus, Trap, TrapKind};
+use crate::mmu::{AmoOp, MemoryBus, Trap, TrapKind};
 
 /// Privilege modes (WARL encoding: U=0, S=1, M=3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -177,7 +177,16 @@ impl<B: MemoryBus> Cpu<B> {
     /// The packed `fcsr` view (fflags + frm).
     pub fn fcsr(&self) -> u64 {
         self.csrs
-            .read(CSR_FCSR, self.cycles, self.instret, self.cycles)
+            .read(CSR_FCSR, self.cycles, self.instret, self.time_value())
+    }
+
+    /// The TIME CSR value: the shared CLINT mtime when the bus has
+    /// one (a system bus — every hart reads the same clock, so a
+    /// deadline armed from `time` can never land behind `mtime`),
+    /// else this hart's own cycle counter (a private / user-mode
+    /// bus has no CLINT; `time` == `cycles` there, as before).
+    pub fn time_value(&self) -> u64 {
+        self.bus.shared_time().unwrap_or(self.cycles)
     }
 
     /// Read an FP register as f32 (low 32 bits; NaN-boxing is ignored on read).
@@ -1089,14 +1098,11 @@ impl<B: MemoryBus> Cpu<B> {
                 // LR: load and set the reservation, in this CPU
                 // and in the shared bus (so another hart's store
                 // to this address invalidates it — see
-                // `MemoryBus::reservation_valid`).
-                let value = if is_w {
-                    crate::decode::sext32(self.bus.read_u32(addr)?)
-                } else {
-                    self.bus.read_u64(addr)?
-                };
+                // `MemoryBus::reservation_valid`). The bus call
+                // does both the load and the registration, so the
+                // two cannot interleave with another hart's store.
+                let value = self.bus.lr(self.hart_id, addr, size)?;
                 self.reservation = Some(addr);
-                self.bus.register_reservation(self.hart_id, addr);
                 self.set_reg(rd, value);
                 Ok(())
             }
@@ -1105,61 +1111,36 @@ impl<B: MemoryBus> Cpu<B> {
                 // this hart's field AND the shared registry (a
                 // store by another hart clears the registry entry
                 // even though this hart's field still names it).
+                // The bus call checks the registry and writes
+                // atomically; it also clears the registry either
+                // way, and `clear_reservation` below clears this
+                // CPU's field. Short-circuit: when this CPU holds
+                // no reservation the bus is never asked to write.
                 let ok = self.reservation == Some(addr)
-                    && self.bus.reservation_valid(self.hart_id, addr);
+                    && self.bus.sc(self.hart_id, addr, size, b)?;
                 self.clear_reservation();
-                if ok {
-                    if is_w {
-                        self.bus.write_u32(addr, b as u32)?;
-                    } else {
-                        self.bus.write_u64(addr, b)?;
-                    }
-                    self.set_reg(rd, 0);
-                } else {
-                    self.set_reg(rd, 1);
-                }
+                self.set_reg(rd, if ok { 0 } else { 1 });
                 Ok(())
             }
             _ => {
                 // AMO: read old, compute the new value, store it,
-                // return the old value (sign-extended for W).
-                let (old, new_val) = if is_w {
-                    let old32 = self.bus.read_u32(addr)?;
-                    let b32 = b as u32;
-                    let n32 = match funct5 {
-                        0 => old32.wrapping_add(b32),                // AMOADD
-                        1 => b32,                                    // AMOSWAP
-                        4 => old32 ^ b32,                            // AMOXOR
-                        8 => old32 | b32,                            // AMOOR
-                        12 => old32 & b32,                           // AMOAND
-                        16 => (old32 as i32).min(b32 as i32) as u32, // AMOMIN
-                        20 => (old32 as i32).max(b32 as i32) as u32, // AMOMAX
-                        24 => old32.min(b32),                        // AMOMINU
-                        28 => old32.max(b32),                        // AMOMAXU
-                        _ => return Err(self.illegal(raw)),
-                    };
-                    (crate::decode::sext32(old32), n32 as u64)
-                } else {
-                    let old = self.bus.read_u64(addr)?;
-                    let n = match funct5 {
-                        0 => old.wrapping_add(b),                // AMOADD
-                        1 => b,                                  // AMOSWAP
-                        4 => old ^ b,                            // AMOXOR
-                        8 => old | b,                            // AMOOR
-                        12 => old & b,                           // AMOAND
-                        16 => (old as i64).min(b as i64) as u64, // AMOMIN
-                        20 => (old as i64).max(b as i64) as u64, // AMOMAX
-                        24 => old.min(b),                        // AMOMINU
-                        28 => old.max(b),                        // AMOMAXU
-                        _ => return Err(self.illegal(raw)),
-                    };
-                    (old, n)
+                // return the old value (sign-extended for W). The
+                // bus call is atomic across harts; the default
+                // trait implementation (private bus) is the old
+                // read + compute + write.
+                let op = match funct5 {
+                    0 => AmoOp::Add,
+                    1 => AmoOp::Swap,
+                    4 => AmoOp::Xor,
+                    8 => AmoOp::Or,
+                    12 => AmoOp::And,
+                    16 => AmoOp::Min,
+                    20 => AmoOp::Max,
+                    24 => AmoOp::Minu,
+                    28 => AmoOp::Maxu,
+                    _ => return Err(self.illegal(raw)),
                 };
-                if is_w {
-                    self.bus.write_u32(addr, new_val as u32)?;
-                } else {
-                    self.bus.write_u64(addr, new_val)?;
-                }
+                let old = self.bus.amo(addr, size, op, b)?;
                 // A store to the reserved address invalidates it
                 // (the bus write above already cleared the shared
                 // registry entry for every hart, including this one).
@@ -1880,7 +1861,9 @@ impl<B: MemoryBus> Cpu<B> {
             CsrSrc::Reg(rs1) => self.reg(rs1),
             CsrSrc::Imm(zimm) => zimm,
         };
-        let old = self.csrs.read(csr, self.cycles, self.instret, self.cycles);
+        let old = self
+            .csrs
+            .read(csr, self.cycles, self.instret, self.time_value());
         // CSRRS/CSRRC with a zero source never writes (read-only access).
         let writes = !(matches!(op, CsrOp::Set | CsrOp::Clear) && src_value == 0);
         // Writes to a read-only CSR (bits [11:10] == 0b11) fault. This

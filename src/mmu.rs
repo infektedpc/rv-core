@@ -120,6 +120,115 @@ pub trait MemoryBus {
     fn reservation_valid(&mut self, _hart: usize, _addr: u64) -> bool {
         true
     }
+
+    /// Atomic read-modify-write (AMO.*): read the value at `addr`,
+    /// apply `op` with `operand`, write the result back, and return
+    /// the ORIGINAL value — atomically with respect to other harts.
+    /// `size` is 4 (W, 32-bit with sign extension) or 8 (D). Default:
+    /// plain read + compute + write — a private bus has one hart, so
+    /// nothing can interleave. A shared bus must hold its atomicity
+    /// lock across the whole operation.
+    fn amo(&mut self, addr: u64, size: u64, op: AmoOp, operand: u64) -> Result<u64, Trap> {
+        let (old, new_val) = if size == 4 {
+            let old32 = self.read_u32(addr)?;
+            let n32 = amo_apply32(op, old32, operand as u32);
+            (crate::decode::sext32(old32), n32 as u64)
+        } else {
+            let old = self.read_u64(addr)?;
+            (old, amo_apply64(op, old, operand))
+        };
+        if size == 4 {
+            self.write_u32(addr, new_val as u32)?;
+        } else {
+            self.write_u64(addr, new_val)?;
+        }
+        Ok(old)
+    }
+
+    /// Load-reserved: read the value at `addr` and register the
+    /// reservation for `hart`. Default: read + `register_reservation`.
+    fn lr(&mut self, hart: usize, addr: u64, size: u64) -> Result<u64, Trap> {
+        let value = if size == 4 {
+            crate::decode::sext32(self.read_u32(addr)?)
+        } else {
+            self.read_u64(addr)?
+        };
+        self.register_reservation(hart, addr);
+        Ok(value)
+    }
+
+    /// Store-conditional: write `value` at `addr` only when `hart`'s
+    /// reservation is still valid, and always clear the reservation
+    /// (success or failure). Returns true on success. Default: check
+    /// + conditional write. A shared bus must make the check+write
+    /// atomic with respect to other harts' stores.
+    fn sc(&mut self, hart: usize, addr: u64, size: u64, value: u64) -> Result<bool, Trap> {
+        if !self.reservation_valid(hart, addr) {
+            self.clear_reservation(hart);
+            return Ok(false);
+        }
+        self.clear_reservation(hart);
+        if size == 4 {
+            self.write_u32(addr, value as u32)?;
+        } else {
+            self.write_u64(addr, value)?;
+        }
+        Ok(true)
+    }
+
+    /// The shared wall-clock time (CLINT mtime) when this bus has
+    /// one. Default: None — the CPU then uses its own cycle counter
+    /// for the TIME CSR, as today. A shared system bus returns
+    /// Some(mtime) so `time` and `mtime` agree exactly on every
+    /// hart (the kernel's scheduler starves when a deadline read
+    /// from `time` lands behind `mtime`).
+    fn shared_time(&self) -> Option<u64> {
+        None
+    }
+}
+
+/// One AMO operation (funct5), as decoded by the CPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AmoOp {
+    Add,
+    Swap,
+    Xor,
+    Or,
+    And,
+    Min,
+    Max,
+    Minu,
+    Maxu,
+}
+
+/// Apply an AMO operation to 32-bit operands.
+pub fn amo_apply32(op: AmoOp, old: u32, operand: u32) -> u32 {
+    match op {
+        AmoOp::Add => old.wrapping_add(operand),
+        AmoOp::Swap => operand,
+        AmoOp::Xor => old ^ operand,
+        AmoOp::Or => old | operand,
+        AmoOp::And => old & operand,
+        AmoOp::Min => (old as i32).min(operand as i32) as u32,
+        AmoOp::Max => (old as i32).max(operand as i32) as u32,
+        AmoOp::Minu => old.min(operand),
+        AmoOp::Maxu => old.max(operand),
+    }
+}
+
+/// Apply an AMO operation to 64-bit operands.
+pub fn amo_apply64(op: AmoOp, old: u64, operand: u64) -> u64 {
+    match op {
+        AmoOp::Add => old.wrapping_add(operand),
+        AmoOp::Swap => operand,
+        AmoOp::Xor => old ^ operand,
+        AmoOp::Or => old | operand,
+        AmoOp::And => old & operand,
+        AmoOp::Min => (old as i64).min(operand as i64) as u64,
+        AmoOp::Max => (old as i64).max(operand as i64) as u64,
+        AmoOp::Minu => old.min(operand),
+        AmoOp::Maxu => old.max(operand),
+    }
 }
 
 /// Page permissions for [`FlatMemory`].
@@ -701,6 +810,38 @@ impl<B: MemoryBus> MemoryBus for Sv39Memory<B> {
     fn reservation_valid(&mut self, hart: usize, addr: u64) -> bool {
         self.inner.reservation_valid(hart, addr)
     }
+
+    /// AMO/LR/SC translate once, then run atomically on the physical
+    /// bus. The default trait implementations would call the inner
+    /// bus's read/write separately, which is NOT atomic across harts
+    /// — the whole point of these operations. Traps keep the virtual
+    /// address as `tval` (the inner bus reports the physical one).
+    fn amo(&mut self, addr: u64, size: u64, op: AmoOp, operand: u64) -> Result<u64, Trap> {
+        self.check_align(addr, size, AccessKind::Store)?;
+        let pa = self.translate(addr, AccessKind::Store)?;
+        self.inner
+            .amo(pa, size, op, operand)
+            .map_err(|t| Trap::new(t.kind, addr))
+    }
+
+    fn lr(&mut self, hart: usize, addr: u64, size: u64) -> Result<u64, Trap> {
+        self.check_align(addr, size, AccessKind::Store)?;
+        let pa = self.translate(addr, AccessKind::Store)?;
+        self.inner.lr(hart, pa, size).map_err(|t| Trap::new(t.kind, addr))
+    }
+
+    fn sc(&mut self, hart: usize, addr: u64, size: u64, value: u64) -> Result<bool, Trap> {
+        self.check_align(addr, size, AccessKind::Store)?;
+        let pa = self.translate(addr, AccessKind::Store)?;
+        self.inner
+            .sc(hart, pa, size, value)
+            .map_err(|t| Trap::new(t.kind, addr))
+    }
+
+    /// The shared wall-clock time comes from the physical bus.
+    fn shared_time(&self) -> Option<u64> {
+        self.inner.shared_time()
+    }
 }
 
 #[cfg(test)]
@@ -1066,5 +1207,98 @@ mod tests {
             mem.write_u64(0x4000_0004, 1),
             Err(Trap::new(TrapKind::StoreAddressMisaligned, 0x4000_0004))
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Round 2 (Linux hang, MMU-on): the real kernel's early page
+    // tables, exactly as Linux 7.x builds them in setup_vm().
+    //
+    // The DTB is NOT read through the kernel-image mapping. It is
+    // mapped with two 2 MiB PMD leaves in fixmap_pmd, at
+    // fix_fdt_va = __fix_to_virt(FIX_FDT), and used as
+    // dtb_early_va = fix_fdt_va + (dtb_pa & (PMD_SIZE - 1))
+    // (arch/riscv/mm/init.c: create_fdt_early_page_table).
+    // For 64-bit Sv39 (see arch/riscv/include/asm/pgtable.h):
+    //   MAX_FDT_SIZE = PMD_SIZE, FIX_FDT_SIZE = 4 MiB,
+    //   FIX_FDT = 1024, FIXADDR_TOP = PCI_IO_START,
+    //   FIXADDR_SIZE = 6 MiB, VMEMMAP_SIZE = 4 GiB
+    //   (VA_BITS 39, STRUCT_PAGE_MAX_SHIFT 6).
+    // With dtb_pa = 0x87f00000 this gives
+    //   fix_fdt_va   = 0xffffffee7ec00000 (vpn2 441, vpn1 502)
+    //   dtb_early_va = 0xffffffee7ed00000 (vpn2 441, vpn1 502, vpn0 256)
+    // i.e. a DIFFERENT PGD entry (441) from the kernel image (510),
+    // reached PGD -> fixmap_pmd -> 2 MiB PMD leaf (PAGE_KERNEL).
+    // The repro's phase 2 only ever exercised a 2 MiB leaf under
+    // PGD 510, so this test pins the fixmap shape the real kernel
+    // actually uses.
+    // ------------------------------------------------------------------
+
+    const FIX_FDT_VA: u64 = 0xffff_ffee_7ec0_0000;
+    const DTB_EARLY_VA: u64 = 0xffff_ffee_7ed0_0000;
+    const DTB_PA: u64 = 0x87f0_0000;
+    const RAM_BASE: u64 = 0x8000_0000;
+
+    /// 128 MiB RAM at 0x80000000 holding the kernel's early page
+    /// tables (PGD @0x81000000, kernel PMD @0x81001000, fixmap_pmd
+    /// @0x81002000, fixmap_pte @0x81003000) and a DTB at 0x87f00000.
+    fn kernel_early_tables() -> Sv39Memory<FlatMemory> {
+        let mut phys = FlatMemory::new(RAM_BASE, 0x800_0000);
+        let w = |m: &mut FlatMemory, addr: u64, v: u64| {
+            m.write_u64(addr, v).unwrap();
+        };
+        // DTB: magic + bootargs string at the same offset the real
+        // DTB uses (bootargs ptr 0x87f000b0).
+        assert!(phys.write_bytes(DTB_PA, &[0xd0, 0x0d, 0xfe, 0xed]));
+        assert!(phys.write_bytes(DTB_PA + 0xb0, b"console=ttyS0 root=/dev/vda rw\0"));
+        // Kernel image marker at the image start.
+        assert!(phys.write_bytes(0x8020_0000, &[0x11, 0x22, 0x33, 0x44]));
+        // PGD: [510] -> kernel PMD, [441] -> fixmap_pmd (V-only).
+        w(&mut phys, 0x8100_0000 + 510 * 8, pte(0x81001, PTE_V));
+        w(&mut phys, 0x8100_0000 + 441 * 8, pte(0x81002, PTE_V));
+        // Kernel PMD: [0] 2 MiB leaf -> 0x80200000, PAGE_KERNEL_EXEC.
+        w(
+            &mut phys,
+            0x8100_1000,
+            pte(0x80200, PTE_V | PTE_R | PTE_W | PTE_X | 0x20 | 0x40 | 0x80),
+        );
+        // fixmap_pmd: [501] -> fixmap_pte (V-only pointer),
+        // [502] 2 MiB leaf -> 0x87e00000, [503] 2 MiB leaf ->
+        // 0x88000000, both PAGE_KERNEL (V|R|W|G|A|D).
+        w(&mut phys, 0x8100_2000 + 501 * 8, pte(0x81003, PTE_V));
+        w(
+            &mut phys,
+            0x8100_2000 + 502 * 8,
+            pte(0x87e00, PTE_V | PTE_R | PTE_W | 0x20 | 0x40 | 0x80),
+        );
+        w(
+            &mut phys,
+            0x8100_2000 + 503 * 8,
+            pte(0x88000, PTE_V | PTE_R | PTE_W | 0x20 | 0x40 | 0x80),
+        );
+        Sv39Memory::new(phys)
+    }
+
+    #[test]
+    fn sv39_kernel_fixmap_dtb_read() {
+        let mut mem = kernel_early_tables();
+        mem.set_vm_state((8u64 << 60) | (0x81000), 1, false, false); // S-mode
+                                                                     // The DTB magic through the fixmap address.
+        assert_eq!(mem.read_u8(DTB_EARLY_VA), Ok(0xd0));
+        assert_eq!(mem.read_u8(DTB_EARLY_VA + 1), Ok(0x0d));
+        assert_eq!(mem.read_u8(DTB_EARLY_VA + 2), Ok(0xfe));
+        assert_eq!(mem.read_u8(DTB_EARLY_VA + 3), Ok(0xed));
+        // The bootargs string at DTB offset 0xb0, NUL-terminated.
+        let mut got = [0u8; 30];
+        for (i, b) in got.iter_mut().enumerate() {
+            *b = mem.read_u8(DTB_EARLY_VA + 0xb0 + i as u64).unwrap();
+        }
+        assert_eq!(&got, b"console=ttyS0 root=/dev/vda rw");
+        assert_eq!(mem.read_u8(DTB_EARLY_VA + 0xb0 + 30), Ok(0));
+        // The fixmap base itself is a different 2 MiB page
+        // (0x87e00000, all zero) — the offset math is not aliased.
+        assert_eq!(mem.read_u8(FIX_FDT_VA), Ok(0));
+        // The kernel image mapping next to it still works (the
+        // marker is in the first 2 MiB chunk, PMD[0]).
+        assert_eq!(mem.read_u32(0xffff_ffff_8000_0000), Ok(0x4433_2211));
     }
 }
