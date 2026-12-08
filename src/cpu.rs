@@ -4302,9 +4302,9 @@ mod tests {
         // OpenSBI emulates it in M-mode), so with bit 6 clear the
         // store traps to M with mtvec=0 and the guest dies at pc=0.
         let code = [
-            enc_u(0x2, 10, 0x37),       // lui x10, 0x2
-            enc_i(2, 10, 0, 10, 0x13),  // addi x10, x10, 2 -> 0x2002
-            enc_s(0, 1, 10, 3),         // sd x1, 0(x10) at 0x2002
+            enc_u(0x2, 10, 0x37),      // lui x10, 0x2
+            enc_i(2, 10, 0, 10, 0x13), // addi x10, x10, 2 -> 0x2002
+            enc_s(0, 1, 10, 3),        // sd x1, 0(x10) at 0x2002
         ];
         let mut cpu = cpu_with(&code);
         cpu.privilege = PrivilegeMode::Supervisor;
@@ -4331,6 +4331,56 @@ mod tests {
         assert_eq!(
             cpu.run(3),
             RunOutcome::Trapped(Trap::new(TrapKind::StoreAddressMisaligned, 0x2002))
+        );
+        assert_eq!(cpu.csrs.raw(CSR_MEPC), 0x1008);
+        assert_eq!(cpu.privilege, PrivilegeMode::Machine);
+        assert_eq!(cpu.pc, 0x8000);
+    }
+
+    #[test]
+    fn load_misaligned_delegated_to_s_with_handoff() {
+        // Round 7: the round-6 fix (delegate bit 6, stores) did NOT
+        // cover misaligned LOADS. Linux 7.4.0-rc6 re-faulted at the
+        // same 1,299,170,682 instructions with `trap
+        // LoadAddressMisaligned (tval 0xfffffc60000bc11) taken to
+        // address 0`: the unaligned-access probe's `ld tmp, 1(&tmp)`
+        // trapped to M because medeleg 0xb149 still left bit 4
+        // clear — and 0xb109 never delegated bit 4 at all (its bits
+        // are 0, 3, 8, 12, 13, 15; the old comment's "4, 8, 9, 11"
+        // was a mis-decode). Same gap as stores: real OpenSBI
+        // emulates misaligned loads in M-mode, this emulator does
+        // not, so bit 4 must be delegated to the OS's S-mode
+        // handler like bit 6. Mirror of the store test above.
+        let code = [
+            enc_u(0x2, 10, 0x37),      // lui x10, 0x2
+            enc_i(2, 10, 0, 10, 0x13), // addi x10, x10, 2 -> 0x2002
+            enc_i(0, 10, 3, 1, 0x03),  // ld x1, 0(x10) at 0x2002
+        ];
+        let mut cpu = cpu_with(&code);
+        cpu.privilege = PrivilegeMode::Supervisor;
+        cpu.csrs.apply_handoff_delegation();
+        cpu.csrs.raw_write(CSR_STVEC, 0x9000);
+        cpu.csrs.raw_write(CSR_MTVEC, 0x8000);
+        assert_eq!(
+            cpu.run(3),
+            RunOutcome::Trapped(Trap::new(TrapKind::LoadAddressMisaligned, 0x2002))
+        );
+        assert_eq!(cpu.csrs.raw(CSR_SEPC), 0x1008);
+        assert_eq!(cpu.csrs.raw(CSR_SCAUSE), 4);
+        assert_eq!(cpu.csrs.raw(CSR_STVAL), 0x2002);
+        assert_eq!(cpu.csrs.raw(CSR_MEPC), 0); // M untouched
+        assert_eq!(cpu.privilege, PrivilegeMode::Supervisor);
+        assert_eq!(cpu.pc, 0x9000);
+        // Contrast: the old OpenSBI value (0xb109, bit 4 clear)
+        // sends the same load to M — the exact failure mode.
+        let mut cpu = cpu_with(&code);
+        cpu.privilege = PrivilegeMode::Supervisor;
+        cpu.csrs.raw_write(CSR_MEDELEG, 0xb109);
+        cpu.csrs.raw_write(CSR_STVEC, 0x9000);
+        cpu.csrs.raw_write(CSR_MTVEC, 0x8000);
+        assert_eq!(
+            cpu.run(3),
+            RunOutcome::Trapped(Trap::new(TrapKind::LoadAddressMisaligned, 0x2002))
         );
         assert_eq!(cpu.csrs.raw(CSR_MEPC), 0x1008);
         assert_eq!(cpu.privilege, PrivilegeMode::Machine);
